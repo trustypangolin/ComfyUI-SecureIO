@@ -1,10 +1,10 @@
 """ComfyUI-SecureIO: encrypted outputs and encrypted image inputs for ComfyUI."""
 
-from . import batch, keys, loaders, nodes
+from . import batch, keys, loaders, nodes, video
 
 NODE_CLASS_MAPPINGS = {}
 NODE_DISPLAY_NAME_MAPPINGS = {}
-for _m in (nodes, loaders, keys, batch):
+for _m in (nodes, loaders, keys, batch, video):
     NODE_CLASS_MAPPINGS.update(_m.NODE_CLASS_MAPPINGS)
     NODE_DISPLAY_NAME_MAPPINGS.update(_m.NODE_DISPLAY_NAME_MAPPINGS)
 

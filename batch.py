@@ -30,6 +30,17 @@ from .paths import IF_EXISTS_OPTIONS, clean_relative_dir, stage_output_path, wri
 
 CATEGORY = "SecureIO"
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".tif", ".tiff", ".bmp"}
+VIDEO_EXTS = {".mp4", ".mov", ".mkv", ".webm", ".m4v", ".avi"}
+
+
+def _media_size(body, is_video):
+    if is_video:
+        import av
+        with av.open(io.BytesIO(body)) as c:
+            vs = c.streams.video[0]
+            return vs.codec_context.width, vs.codec_context.height
+    with Image.open(io.BytesIO(body)) as im:
+        return im.size
 _SKIP_DIRS = {".stfolder", ".stversions", "__pycache__"}
 
 
@@ -49,6 +60,19 @@ def _files(folder_abs, recursive, keep):
         found += [os.path.join(root, f) for f in sorted(files) if keep(f)]
         if not recursive:
             break
+    return found
+
+
+def ceio_files(folder_abs, recursive, video):
+    """.ceio files under a folder whose header video flag matches `video` (unreadable files are skipped)."""
+    found = []
+    for p in _files(folder_abs, recursive, lambda f: f.endswith(".ceio")):
+        with open(p, "rb") as f:
+            try:
+                if bool(ceio.read_header(f.read(4096))["flags"] & ceio.FLAG_VIDEO) == video:
+                    found.append(p)
+            except ceio.CeioError:
+                continue
     return found
 
 
@@ -73,6 +97,9 @@ class SecureIOEncryptFolder:
             "stage": ("STRING", {"default": "secure/encrypted_in", "tooltip": "Output folder; subfolders mirror the input."}),
             "if_exists": (IF_EXISTS_OPTIONS, {"default": "overwrite"}),
             "recovery_recipient": ("STRING", {"forceInput": True, "tooltip": "Recovery public key (from Test Recovery Key)."}),
+        }, "optional": {
+            "media": (["images", "videos", "images and videos"], {"default": "images",
+                      "tooltip": "Which files to encrypt. Videos are sealed as their original bytes with the video flag."}),
         }}
 
     RETURN_TYPES = ("STRING", "STRING", "INT", "STRING")
@@ -87,7 +114,7 @@ class SecureIOEncryptFolder:
     def IS_CHANGED(cls, **_):
         return float("nan")   # new leaves every run
 
-    def encrypt(self, folder, pattern, recursive, stage, if_exists, recovery_recipient):
+    def encrypt(self, folder, pattern, recursive, stage, if_exists, recovery_recipient, media="images"):
         from .keys import LEAF_CERT_VALIDITY, _load_root, _write_key, _x25519_cert
         from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
 
@@ -96,10 +123,12 @@ class SecureIOEncryptFolder:
         rec_pub = ceio.parse_public(recovery_recipient)
         rec_id = ceio.key_id_for(ceio.public_bytes(rec_pub)).hex()
         pat = (pattern or "*").lower()
-        files = _files(src, recursive, lambda f: os.path.splitext(f)[1].lower() in IMAGE_EXTS
+        exts = IMAGE_EXTS | VIDEO_EXTS if media == "images and videos" else (
+            VIDEO_EXTS if media == "videos" else IMAGE_EXTS)
+        files = _files(src, recursive, lambda f: os.path.splitext(f)[1].lower() in exts
                        and fnmatch.fnmatch(f.lower(), pat))
         if not files:
-            raise ValueError(f"no images matching {pattern!r} in input/{folder}")
+            raise ValueError(f"no {media} matching {pattern!r} in input/{folder}")
         kdir = key_dir()
         os.makedirs(kdir, exist_ok=True)
         root_key, root_cert = _load_root()
@@ -111,8 +140,8 @@ class SecureIOEncryptFolder:
             rel_dir = os.path.relpath(os.path.dirname(path), src).replace("\\", "/")
             rel_dir = "" if rel_dir == "." else rel_dir
             name = os.path.basename(path)
-            with Image.open(io.BytesIO(body)) as im:
-                w, h = im.size
+            is_video = os.path.splitext(name)[1].lower() in VIDEO_EXTS
+            w, h = _media_size(body, is_video)
             sk = X25519PrivateKey.generate()
             leaf_id = ceio.key_id_for(ceio.public_bytes(sk.public_key())).hex()
             base = f"{os.path.splitext(name)[0]}_{stamp}_{leaf_id[:8]}"
@@ -126,7 +155,8 @@ class SecureIOEncryptFolder:
                                 "original": None, "original_sha256": None, "encrypted": True}}
             out = stage_output_path(stage, "/".join(p for p in (folder if folder != "." else "", rel_dir) if p),
                                     name + ".ceio")
-            write_atomic(out, ceio.seal(body, meta, sk.public_key(), extra_recipients=(rec_pub,)), if_exists)
+            write_atomic(out, ceio.seal(body, meta, sk.public_key(), flags=ceio.FLAG_VIDEO if is_video else 0,
+                                        extra_recipients=(rec_pub,)), if_exists)
             del sk, body
             lines.append(f"{os.path.relpath(out, folder_paths.get_output_directory())}  <- leaf {leaf_id} "
                          f"({base}.ceio.json)")
@@ -162,7 +192,7 @@ class LoadEncryptedImagesFromFolder:
     @classmethod
     def IS_CHANGED(cls, root, folder, recursive, key, delete_leaf_after_use):
         try:
-            files = _files(_resolve_folder(root, folder), recursive, lambda f: f.endswith(".ceio"))
+            files = ceio_files(_resolve_folder(root, folder), recursive, video=False)
         except ValueError as e:
             return str(e)
         m = hashlib.sha256(f"{key}|{delete_leaf_after_use}|{'|'.join(_list_keys())}".encode())
@@ -173,7 +203,7 @@ class LoadEncryptedImagesFromFolder:
 
     def execute(self, root, folder, recursive, key, delete_leaf_after_use):
         src = _resolve_folder(root, folder)
-        files = _files(src, recursive, lambda f: f.endswith(".ceio"))
+        files = ceio_files(src, recursive, video=False)
         if not files:
             raise ValueError(f"no .ceio files in {root}/{folder}")
         single = LoadEncryptedImageWithMetadata()

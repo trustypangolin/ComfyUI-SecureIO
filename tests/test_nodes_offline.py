@@ -96,8 +96,8 @@ class SaverTest(unittest.TestCase):
         frames = torch.rand(30, 64, 64, 3, generator=torch.Generator().manual_seed(1))
         v = InputImpl.VideoFromComponents(Types.VideoComponents(images=frames, frame_rate=Fraction(24)))
         before = set(os.listdir(tempfile.gettempdir()))
-        res = nodes.SaveEncryptedVideoWithFilename().save(v, self.pub, "dataset_prep/05_orbit", "subject01",
-                                                          "clip", "overwrite", True, suffix="_orbitL",
+        res = nodes.SaveEncryptedVideoWithFilename().save(self.pub, "dataset_prep/05_orbit", "subject01",
+                                                          "clip", "overwrite", True, video=v, suffix="_orbitL",
                                                           prompt={"p": 1})
         new_tmp = [f for f in set(os.listdir(tempfile.gettempdir())) - before if f.endswith((".mp4", ".png"))]
         self.assertEqual(new_tmp, [])
@@ -482,6 +482,104 @@ class BatchRoundTripTest(unittest.TestCase):
         self.assertTrue(os.path.isfile(os.path.join(ca, "recovery.ceio.json")))              # recovery kept
         plain = [os.path.join(dp, f) for dp, _, fs in os.walk(out) for f in fs if not f.endswith(".ceio")]
         self.assertEqual(plain, [])                                                           # no plaintext in output
+
+
+class VideoTest(unittest.TestCase):
+    """Video round trips: frames + audio -> encrypted saver -> encrypted video loaders (single and folder)."""
+
+    @classmethod
+    def setUpClass(cls):
+        from comfy_api.latest import InputImpl, Types
+        cls.root = tempfile.mkdtemp(dir=SCRATCH)
+        cls.out, cls.inp, cls.keys, cls.ca = (os.path.join(cls.root, d) for d in ("output", "input", "keys", "ca"))
+        for d in (cls.out, cls.inp, cls.keys):
+            os.makedirs(d)
+        folder_paths.set_output_directory(cls.out)
+        folder_paths.set_input_directory(cls.inp)
+        os.environ.update(SECUREIO_KEY_DIR=cls.keys, SECUREIO_TEST_ROOT=cls.ca)
+        for v in ("SECUREIO_ROOT_CERT", "SECUREIO_RECOVERY_KEY"):
+            os.environ.pop(v, None)
+        cls.ca_keys = make_ca(cls.ca)
+        cls.rec_pub, cls.rec_id, _ = sys.modules[PACK + ".keys"].SecureIOTestRecoveryKey().get()
+        # 30 frames of flat colours (survive H.264 nearly exactly) + 1 s of a 440 Hz tone, stereo
+        cls.frames = torch.stack([torch.full((64, 96, 3), (i % 10) / 10.0) for i in range(30)])
+        t = torch.arange(48000) / 48000.0
+        tone = torch.sin(2 * torch.pi * 440 * t) * 0.5
+        cls.audio = {"waveform": torch.stack([tone, tone]).unsqueeze(0), "sample_rate": 48000}
+        cls.InputImpl, cls.Types = InputImpl, Types
+
+    def test_frames_audio_round_trip(self):
+        video = sys.modules[PACK + ".video"]
+        leaf = make_leaf(self.ca_keys, self.keys, "vid1")
+        path = nodes.SaveEncryptedVideoWithFilename().save(
+            leaf, "secure/vid", "", "clip", "overwrite", True, images=self.frames, audio=self.audio, fps=30.0, crf=0,
+            original="1990/clip.mov", original_sha256="ef" * 32, recovery_recipient=self.rec_pub)["result"][0]
+        data = Path(path).read_bytes()
+        h = ceio.read_header(data)
+        self.assertEqual((h["flags"] & ceio.FLAG_VIDEO, h["recipients"]), (ceio.FLAG_VIDEO, 2))
+        for s in (b"ftyp", b"moov", b"mdat"):
+            self.assertNotIn(s, data)                                      # no cleartext MP4 structure
+        out = video.LoadEncryptedVideo().execute("", loaders.KEY_MATCH, True, ceio_path=path)
+        vid, imgs, aud, fps, n, vinfo, base, stem, rel, sha, orig, orig_sha, key_id, info = out
+        self.assertEqual((n, round(fps), imgs.shape[1:], base, stem), (30, 30, (64, 96, 3), "clip.mp4", "clip"))
+        self.assertLess(float((imgs - self.frames).abs().max()), 0.03)
+        self.assertEqual((aud["sample_rate"], aud["waveform"].shape[1]), (48000, 2))
+        self.assertGreater(aud["waveform"].shape[2], 40000)
+        self.assertEqual((orig, orig_sha), ("1990/clip.mov", "ef" * 32))
+        self.assertEqual((vinfo["loaded_frame_count"], vinfo["source_width"]), (30, 96))
+        self.assertEqual(vid.get_components().images.shape[0], 30)        # VIDEO is the whole clip, in memory
+        self.assertIn("leaf deleted", info)
+        with self.assertRaisesRegex(ceio.CeioError, "no key in"):         # leaf gone ...
+            run_loader_video = video.LoadEncryptedVideo().execute
+            run_loader_video("", loaders.KEY_MATCH, False, ceio_path=path)
+        out = video.LoadEncryptedVideo().execute("", loaders.KEY_RECOVERY, False, frame_load_cap=5,
+                                                 skip_first_frames=10, select_every_nth=2, ceio_path=path)
+        self.assertEqual((out[4], round(out[3])), (5, 15))                 # ... the recovery key still opens it
+        self.assertLess(float((out[1] - self.frames[10:20:2]).abs().max()), 0.03)
+        self.assertAlmostEqual(out[2]["waveform"].shape[2] / 48000, 10 / 30, delta=0.05)
+        with self.assertRaisesRegex(ValueError, "holds a video"):
+            run_loader("", loaders.KEY_RECOVERY, ceio_path=path)          # the image loader refuses videos
+
+    def test_video_input_and_no_audio(self):
+        video = sys.modules[PACK + ".video"]
+        src = self.InputImpl.VideoFromComponents(self.Types.VideoComponents(images=self.frames[:12],
+                                                                           frame_rate=__import__("fractions").Fraction(24)))
+        path = nodes.SaveEncryptedVideoWithFilename().save(self.rec_pub, "secure/vid", "", "silent", "overwrite",
+                                                           True, video=src)["result"][0]
+        out = video.LoadEncryptedVideo().execute("", loaders.KEY_RECOVERY, False, ceio_path=path)
+        self.assertEqual(out[4], 12)
+        self.assertEqual(float(out[2]["waveform"].abs().max()), 0.0)       # silent audio, right length
+        self.assertIn("no audio track", out[13])
+        with self.assertRaisesRegex(ValueError, "wire either"):
+            nodes.SaveEncryptedVideoWithFilename().save(self.rec_pub, "secure/vid", "", "none", "overwrite", True)
+
+    def test_folder_one_per_run_and_encrypt_folder(self):
+        video, batch = sys.modules[PACK + ".video"], sys.modules[PACK + ".batch"]
+        os.makedirs(os.path.join(self.inp, "clips"))
+        for i in range(2):                                                 # two source videos + one image
+            v = self.InputImpl.VideoFromComponents(self.Types.VideoComponents(
+                images=self.frames[:8 + i], frame_rate=__import__("fractions").Fraction(24)))
+            v.save_to(os.path.join(self.inp, "clips", f"c{i}.mp4"), format=self.Types.VideoContainer.MP4,
+                      codec=self.Types.VideoCodec.H264)
+        Image.new("RGB", (10, 10)).save(os.path.join(self.inp, "clips", "still.png"))
+        src_bytes = Path(self.inp, "clips", "c0.mp4").read_bytes()
+        r = batch.SecureIOEncryptFolder().encrypt("clips", "*", False, "secure/enc_mixed", "overwrite", self.rec_pub,
+                                                  media="images and videos")["result"]
+        self.assertEqual(r[2], 3)
+        L = video.LoadEncryptedVideoFromFolder()
+        a = L.execute("output", "secure/enc_mixed", True, 0, loaders.KEY_MATCH, True)
+        b = L.execute("output", "secure/enc_mixed", True, 1, loaders.KEY_MATCH, True)
+        self.assertEqual((a[7], a[4], a[-1], b[7], b[4]), ("c0", 8, 2, "c1", 9))   # the png is skipped
+        self.assertEqual(hashlib_sha(src_bytes), a[9])                     # original bytes were sealed unchanged
+        with self.assertRaisesRegex(ValueError, "past the last"):
+            L.execute("output", "secure/enc_mixed", True, 2, loaders.KEY_RECOVERY, False)
+        imgs = batch.LoadEncryptedImagesFromFolder().execute("output", "secure/enc_mixed", True, loaders.KEY_MATCH, True)
+        self.assertEqual(imgs[3], ["still"])                               # the image folder loader skips videos
+
+
+def hashlib_sha(b):
+    import hashlib
+    return hashlib.sha256(b).hexdigest()
 
 
 if __name__ == "__main__":

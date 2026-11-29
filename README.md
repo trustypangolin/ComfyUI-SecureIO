@@ -30,6 +30,18 @@ Encrypted outputs for ComfyUI: the server writes only ciphertext that it can't d
 - **Wired inputs:** `ceio_path` (a `.ceio` in `input/` or `output/`, e.g. a saver's `saved_path`) and `key_file` override the dropdowns; leave the dropdowns on `(use ceio_path)` / `(use key_file)`.
 - **What it doesn't cover:** downstream savers and previews still write whatever they normally write. Use the encrypted savers if the outputs must stay sealed too.
 
+### Video
+
+| Node | Does |
+|---|---|
+| `SaveEncryptedVideoWithFilename` | Takes a `VIDEO` **or** `images` (+ `fps`, `audio`), e.g. straight from MiniMax H3 or VideoHelperSuite. Encodes H.264 MP4 in memory (`crf`, 0 = lossless) and seals it with the video flag. Same recipient / recovery / provenance inputs as the image saver. |
+| `LoadEncryptedVideo` | Decrypts and decodes a video `.ceio` in memory with PyAV (no ffmpeg subprocess, no temp file). Outputs `video` (`VIDEO`, the whole clip, for built-in nodes), `IMAGE` frames + `audio` + `fps` + `frame_count` (MiniMax H3, VideoHelperSuite), `video_info` (VideoHelperSuite's `VHS_VIDEOINFO`), then name / provenance / `KEY_ID` / `INFO`. `frame_load_cap`, `skip_first_frames`, `select_every_nth` apply to the frames and audio only. A video without audio gives silent audio of the same length. Same key options as the image loader. |
+| `LoadEncryptedVideoFromFolder` | **One video per queued run**, picked by `index` (set it to increment and queue N runs), so memory stays at one clip. Adds `index` and `count` outputs. |
+
+- Replace VideoHelperSuite's **Load Video** (needs a file path) and **Video Combine** (writes plaintext to output, or to temp even with saving off) with these. Its processing nodes work unchanged on the frames, audio and `video_info`.
+- Decoded frames are the memory cost: 124 frames at 768×1344 are about 1.5 GB as float32. Whole files are decrypted in memory, which suits clips, not multi-GB videos.
+- `SecureIOEncryptFolder` has a `media` option (`images`, `videos`, `images and videos`). Videos are sealed as their original bytes. The image folder loader skips video files and the video folder loader skips images.
+
 | Folder / B2 node | Does |
 |---|---|
 | `SecureIOEncryptFolder` | **HOST ONLY, test keys.** Seals each image's original bytes in an input folder to a **new leaf of its own** (into the key dir) plus the recovery key → `output/<stage>/<input folder>/<name>.ceio`. |

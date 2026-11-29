@@ -123,6 +123,29 @@ def check_cert(key_path):
     return f"{cert.subject.rfc4514_string()} chains to root"
 
 
+def open_sealed(path, data, header, key, key_file=None):
+    """Pick the key (wired key_file, '(match key_id)', '(recovery key)' or a dropdown name), check its cert,
+    and decrypt in memory. -> (meta, body, key_path, key_id, cert_line, how). Shared by image and video loaders."""
+    if key_file:
+        key_path, how = _resolve_key(key_file), "wired key_file"
+    elif key == KEY_MATCH:
+        key_path, how = _match_key(header["key_ids"]), "matched a recipient key_id in the key dir"
+    elif key == KEY_RECOVERY:
+        key_path, how = recovery_key_path(), "recovery key"
+        if not os.path.isfile(key_path):
+            raise ceio.CeioError(f"no recovery key at {key_path}")
+    else:
+        key_path, how = _resolve_key(key), "picked in dropdown"
+    cert_line = check_cert(key_path)          # chain / usage / same key: refuse before decrypting
+    private_key = ceio._load_key(key_path)
+    key_pub_id = ceio.key_id_for(ceio.public_bytes(private_key.public_key())).hex()
+    if key_pub_id not in header["key_ids"]:
+        raise ceio.CeioError(f"{os.path.basename(path)} was sealed to key_id(s) {header['key_ids']}, "
+                             f"but {os.path.basename(key_path)} is key_id {key_pub_id}")
+    meta, body = ceio.open_(data, private_key)
+    return meta, body, key_path, key_pub_id, cert_line, how
+
+
 def wipe_leaf(key_path):
     """Delete a used leaf key (+ its .crt): overwrite with zeros, then remove. Only files directly in the key
     dir, never the recovery key. Returns a line for INFO. Note: on an SSD the overwrite doesn't guarantee the
@@ -263,23 +286,7 @@ class LoadEncryptedImageWithMetadata:
         header = ceio.read_header(data)
         if header["flags"] & ceio.FLAG_VIDEO:
             raise ValueError(f"{os.path.basename(path)} holds a video, not an image")
-        if key_file:
-            key_path, how = _resolve_key(key_file), "wired key_file"
-        elif key == KEY_MATCH:
-            key_path, how = _match_key(header["key_ids"]), "matched a recipient key_id in the key dir"
-        elif key == KEY_RECOVERY:
-            key_path, how = recovery_key_path(), "recovery key"
-            if not os.path.isfile(key_path):
-                raise ceio.CeioError(f"no recovery key at {key_path}")
-        else:
-            key_path, how = _resolve_key(key), "picked in dropdown"
-        cert_line = check_cert(key_path)          # chain / usage / same key: refuse before decrypting
-        private_key = ceio._load_key(key_path)
-        key_pub_id = ceio.key_id_for(ceio.public_bytes(private_key.public_key())).hex()
-        if key_pub_id not in header["key_ids"]:
-            raise ceio.CeioError(f"{os.path.basename(path)} was sealed to key_id(s) {header['key_ids']}, "
-                                 f"but {os.path.basename(key_path)} is key_id {key_pub_id}")
-        meta, body = ceio.open_(data, private_key)
+        meta, body, key_path, key_pub_id, cert_line, how = open_sealed(path, data, header, key, key_file)
 
         img = Image.open(io.BytesIO(body))
         prompt, metadata = _png_metadata(img)
@@ -296,7 +303,6 @@ class LoadEncryptedImageWithMetadata:
                                 "resolution": f"{width}x{height}", "encrypted": True,
                                 "key_id": key_pub_id, "recipients": header["key_ids"]}
         sha = hashlib.sha256(body).hexdigest()
-        del private_key
         wiped = wipe_leaf(key_path) if delete_leaf_after_use else "kept (delete_leaf_after_use off)"
         info = "\n".join([
             "decrypted in memory (nothing plaintext written)",

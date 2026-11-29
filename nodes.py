@@ -152,7 +152,14 @@ class SaveEncryptedImageWithFilename:
 class SaveEncryptedVideoWithFilename:
     @classmethod
     def INPUT_TYPES(cls):
-        return {"required": {"video": ("VIDEO",), **COMMON_INPUTS}, "optional": dict(OPTIONAL_INPUTS),
+        return {"required": dict(COMMON_INPUTS),
+                "optional": {
+                    "video": ("VIDEO", {"tooltip": "A VIDEO (built-in nodes). Or wire images (+ fps, audio) instead."}),
+                    "images": ("IMAGE", {"tooltip": "Frames, e.g. MiniMax H3 or VideoHelperSuite output. Used when video isn't wired."}),
+                    "audio": ("AUDIO", {"tooltip": "Soundtrack for images (ignored when video is wired)."}),
+                    "fps": ("FLOAT", {"default": 24.0, "min": 0.01, "max": 1000.0, "step": 0.01, "tooltip": "Frame rate for images."}),
+                    "crf": ("INT", {"default": 19, "min": 0, "max": 51, "tooltip": "H.264 quality: lower = better and larger; 0 = lossless."}),
+                    **OPTIONAL_INPUTS},
                 "hidden": {"prompt": "PROMPT", "extra_pnginfo": "EXTRA_PNGINFO"}}
 
     RETURN_TYPES = ("STRING",)
@@ -160,13 +167,21 @@ class SaveEncryptedVideoWithFilename:
     FUNCTION = "save"
     OUTPUT_NODE = True
     CATEGORY = CATEGORY
-    DESCRIPTION = "Saves a video as output/<stage>/<mirror_dir>/<stem><suffix>.mp4.ceio (H.264), encrypted to `recipient`."
+    DESCRIPTION = ("Saves a video (VIDEO, or IMAGE frames + fps + audio) as output/<stage>/<mirror_dir>/<stem><suffix>"
+                   ".mp4.ceio (H.264, built in memory), encrypted to `recipient`.")
 
-    def save(self, video, recipient, stage, mirror_dir, stem, if_exists="error", embed_workflow=True,
-             suffix="", extra_metadata="", original=None, original_sha256=None, require_original=False,
-             recovery_recipient=None, prompt=None, extra_pnginfo=None):
-        from comfy_api.latest import Types
+    def save(self, recipient, stage, mirror_dir, stem, if_exists="error", embed_workflow=True, video=None,
+             images=None, audio=None, fps=24.0, crf=19, suffix="", extra_metadata="", original=None,
+             original_sha256=None, require_original=False, recovery_recipient=None, prompt=None, extra_pnginfo=None):
+        from fractions import Fraction
 
+        from comfy_api.latest import InputImpl, Types
+
+        if video is None:
+            if images is None:
+                raise ValueError("wire either video, or images (+ fps, audio)")
+            video = InputImpl.VideoFromComponents(Types.VideoComponents(
+                images=images, audio=audio, frame_rate=Fraction(fps).limit_denominator(1001)))
         pub, extra = _recipients(recipient, recovery_recipient)
         restore = _restore(extra_metadata, original, original_sha256, require_original,
                            "/".join(p for p in (mirror_dir.strip(), stem + suffix) if p))
@@ -182,7 +197,8 @@ class SaveEncryptedVideoWithFilename:
         metadata["restore"] = restore
 
         buf = io.BytesIO()   # never a file: the plaintext MP4 exists only in RAM
-        video.save_to(buf, format=Types.VideoContainer.MP4, codec=Types.VideoCodec.H264, metadata=metadata)
+        video.save_to(buf, format=Types.VideoContainer.MP4, codec=Types.VideoCodec.H264, metadata=metadata,
+                      crf=float(crf))
         w, h = video.get_dimensions()
         meta = {"name": name, "mime": "video/mp4", "width": int(w), "height": int(h), "restore": restore}
         write_atomic(path, ceio.seal(buf.getvalue(), meta, pub, flags=ceio.FLAG_VIDEO, extra_recipients=extra),
