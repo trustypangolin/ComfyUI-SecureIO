@@ -23,14 +23,17 @@ import re
 import folder_paths
 from PIL import Image
 
-from . import ceio
-from .loaders import (KEY_MATCH, KEY_RECOVERY, LoadEncryptedImageWithMetadata, _list_keys, key_dir,
-                      recovery_key_path)
+from . import ceio, decoy
+from .decoy import DECOY_INPUTS
+from .loaders import (KEY_DECOY, KEY_MATCH, KEY_RECOVERY, LoadEncryptedImageWithMetadata, _list_keys, join_rel,
+                      key_dir, recovery_key_path)
 from .paths import IF_EXISTS_OPTIONS, clean_relative_dir, stage_output_path, write_atomic
 
 CATEGORY = "SecureIO"
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".tif", ".tiff", ".bmp"}
 VIDEO_EXTS = {".mp4", ".mov", ".mkv", ".webm", ".m4v", ".avi"}
+TEXT_EXTS = {".txt"}
+MEDIA_OPTIONS = ["images", "videos", "images and videos", "texts"]
 
 
 def _media_size(body, is_video):
@@ -63,13 +66,19 @@ def _files(folder_abs, recursive, keep):
     return found
 
 
-def ceio_files(folder_abs, recursive, video):
-    """.ceio files under a folder whose header video flag matches `video` (unreadable files are skipped)."""
+def _kind(flags):
+    return "text" if flags & ceio.FLAG_TEXT else ("video" if flags & ceio.FLAG_VIDEO else "image")
+
+
+def ceio_files(folder_abs, recursive, video=False, kind=None):
+    """.ceio files under a folder of one kind ('image', 'video' or 'text', from the header flags; `video` is the
+    older way to ask for 'video' or 'image'). Unreadable files are skipped."""
+    kind = kind or ("video" if video else "image")
     found = []
     for p in _files(folder_abs, recursive, lambda f: f.endswith(".ceio")):
         with open(p, "rb") as f:
             try:
-                if bool(ceio.read_header(f.read(4096))["flags"] & ceio.FLAG_VIDEO) == video:
+                if _kind(ceio.read_header(f.read(4096))["flags"]) == kind:
                     found.append(p)
             except ceio.CeioError:
                 continue
@@ -98,8 +107,9 @@ class SecureIOEncryptFolder:
             "if_exists": (IF_EXISTS_OPTIONS, {"default": "overwrite"}),
             "recovery_recipient": ("STRING", {"forceInput": True, "tooltip": "Recovery public key (from Test Recovery Key)."}),
         }, "optional": {
-            "media": (["images", "videos", "images and videos"], {"default": "images",
-                      "tooltip": "Which files to encrypt. Videos are sealed as their original bytes with the video flag."}),
+            "media": (MEDIA_OPTIONS, {"default": "images",
+                      "tooltip": "Which files to encrypt. Videos are sealed as their original bytes with the video flag. texts: UTF-8 .txt prompts, sealed with the text flag for Load Encrypted Text / Encrypted Text Encode (no decoys)."}),
+            **DECOY_INPUTS,
         }}
 
     RETURN_TYPES = ("STRING", "STRING", "INT", "STRING")
@@ -114,7 +124,8 @@ class SecureIOEncryptFolder:
     def IS_CHANGED(cls, **_):
         return float("nan")   # new leaves every run
 
-    def encrypt(self, folder, pattern, recursive, stage, if_exists, recovery_recipient, media="images"):
+    def encrypt(self, folder, pattern, recursive, stage, if_exists, recovery_recipient, media="images",
+                decoy_recipient=None, decoy_folder="decoys", opaque_names=False):
         from .keys import LEAF_CERT_VALIDITY, _load_root, _write_key, _x25519_cert
         from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
 
@@ -123,8 +134,10 @@ class SecureIOEncryptFolder:
         rec_pub = ceio.parse_public(recovery_recipient)
         rec_id = ceio.key_id_for(ceio.public_bytes(rec_pub)).hex()
         pat = (pattern or "*").lower()
-        exts = IMAGE_EXTS | VIDEO_EXTS if media == "images and videos" else (
-            VIDEO_EXTS if media == "videos" else IMAGE_EXTS)
+        exts = {"images and videos": IMAGE_EXTS | VIDEO_EXTS, "videos": VIDEO_EXTS,
+                "texts": TEXT_EXTS}.get(media, IMAGE_EXTS)
+        if media == "texts" and decoy_recipient and decoy_recipient.strip():
+            raise ValueError("decoys are images or videos; unwire decoy_recipient for media 'texts'")
         files = _files(src, recursive, lambda f: os.path.splitext(f)[1].lower() in exts
                        and fnmatch.fnmatch(f.lower(), pat))
         if not files:
@@ -133,7 +146,8 @@ class SecureIOEncryptFolder:
         os.makedirs(kdir, exist_ok=True)
         root_key, root_cert = _load_root()
         stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-        lines = [f"HOST ONLY encrypt: {len(files)} file(s) from input/{folder}, recovery key_id {rec_id}"]
+        lines = [f"HOST ONLY encrypt: {len(files)} file(s) from input/{folder}, recovery key_id {rec_id}"
+                 + (" (opaque names: real names are sealed inside, not listed here)" if opaque_names else "")]
         for path in files:
             with open(path, "rb") as f:
                 body = f.read()
@@ -141,25 +155,42 @@ class SecureIOEncryptFolder:
             rel_dir = "" if rel_dir == "." else rel_dir
             name = os.path.basename(path)
             is_video = os.path.splitext(name)[1].lower() in VIDEO_EXTS
-            w, h = _media_size(body, is_video)
+            is_text = os.path.splitext(name)[1].lower() in TEXT_EXTS
+            if is_text:
+                try:
+                    body.decode("utf-8-sig")
+                except UnicodeDecodeError:
+                    raise ValueError(f"{name} is not UTF-8 text") from None
+                w = h = 0
+            else:
+                w, h = _media_size(body, is_video)
             sk = X25519PrivateKey.generate()
             leaf_id = ceio.key_id_for(ceio.public_bytes(sk.public_key())).hex()
-            base = f"{os.path.splitext(name)[0]}_{stamp}_{leaf_id[:8]}"
+            # opaque: the leaf's file name mustn't give the image's name away either
+            base = f"leaf_{stamp}_{leaf_id[:8]}" if opaque_names else f"{os.path.splitext(name)[0]}_{stamp}_{leaf_id[:8]}"
             cert = _x25519_cert(root_key, root_cert, base, sk, LEAF_CERT_VALIDITY)
             _write_key(os.path.join(kdir, base + ".ceio.json"), os.path.join(kdir, base + ".crt"), sk, cert,
                        "TEST LEAF KEY - RAM disk only")
-            meta = {"name": name, "mime": mimetypes.guess_type(name)[0] or "application/octet-stream",
+            mime = "text/plain; charset=utf-8" if is_text else mimetypes.guess_type(name)[0]
+            meta = {"name": name, "mime": mime or "application/octet-stream",
                     "width": w, "height": h,
                     "restore": {"source": os.path.relpath(path, inp).replace("\\", "/"),
                                 "source_sha256": hashlib.sha256(body).hexdigest(), "schema": 1,
                                 "original": None, "original_sha256": None, "encrypted": True}}
-            out = stage_output_path(stage, "/".join(p for p in (folder if folder != "." else "", rel_dir) if p),
-                                    name + ".ceio")
-            write_atomic(out, ceio.seal(body, meta, sk.public_key(), flags=ceio.FLAG_VIDEO if is_video else 0,
-                                        extra_recipients=(rec_pub,)), if_exists)
+            mirror = "/".join(p for p in (folder if folder != "." else "", rel_dir) if p)
+            if opaque_names:
+                out = stage_output_path(stage, "", decoy.opaque_name())
+                meta["rel_dir"] = mirror
+            else:
+                out = stage_output_path(stage, mirror, name + ".ceio")
+            fake = None if is_text else decoy.make_decoy(decoy_folder, decoy_recipient, is_video, w, h,
+                                                         os.path.splitext(name)[1])
+            flags = ceio.FLAG_TEXT if is_text else (ceio.FLAG_VIDEO if is_video else 0)
+            write_atomic(out, decoy.seal(body, meta, sk.public_key(), (rec_pub,), flags, fake, opaque_names),
+                         if_exists)
             del sk, body
             lines.append(f"{os.path.relpath(out, folder_paths.get_output_directory())}  <- leaf {leaf_id} "
-                         f"({base}.ceio.json)")
+                         f"({base}.ceio.json){', with decoy' if fake else ''}")
         out_stage = clean_relative_dir(stage, "stage")
         info = "\n".join(lines)
         return {"ui": {"text": [info]},
@@ -175,7 +206,7 @@ class LoadEncryptedImagesFromFolder:
             "root": (["output", "input"], {"default": "output"}),
             "folder": ("STRING", {"default": "secure/encrypted_in", "tooltip": "Folder under root holding .ceio files."}),
             "recursive": ("BOOLEAN", {"default": True}),
-            "key": ([KEY_MATCH, KEY_RECOVERY], {"tooltip": "(match key_id): each file's own leaf in R:\\leaf. (recovery key): the recovery key."}),
+            "key": ([KEY_MATCH, KEY_RECOVERY, KEY_DECOY], {"tooltip": "(match key_id): each file's own leaf in R:\\leaf. (recovery key): the recovery key. (decoy key): the decoys."}),
             "delete_leaf_after_use": ("BOOLEAN", {"default": True, "tooltip": "Delete each leaf after its file is decrypted (never the recovery key)."}),
         }}
 
@@ -210,8 +241,9 @@ class LoadEncryptedImagesFromFolder:
         out = tuple([] for _ in self.RETURN_TYPES)
         for path in files:
             r = single.execute("", key, delete_leaf_after_use, ceio_path=path)
-            rel_dir = os.path.relpath(os.path.dirname(path), src).replace("\\", "/")
-            values = (r[0], r[1], r[4], r[10], "" if rel_dir == "." else rel_dir, r[11], r[7], r[6], r[12], r[13],
+            rel_dir = join_rel(os.path.relpath(os.path.dirname(path), src).replace("\\", "/"),
+                               r[3]["fileinfo"].get("sealed_rel_dir", ""))
+            values = (r[0], r[1], r[4], r[10], rel_dir, r[11], r[7], r[6], r[12], r[13],
                       r[14], r[15])
             for lst, v in zip(out, values):
                 lst.append(v)

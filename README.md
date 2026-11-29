@@ -1,6 +1,6 @@
 # ComfyUI-SecureIO
 
-Encrypted outputs for ComfyUI: the server writes only ciphertext that it can't decrypt itself. Plus an encrypted image loader for inputs, which decrypts with a leaf key kept on the RAM disk, or with a long-lived recovery key.
+Encrypted outputs for ComfyUI: the server writes only ciphertext that it can't decrypt itself. Plus encrypted prompt loading (see Prompts), and an encrypted image loader for inputs, which decrypts with a leaf key kept on the RAM disk, or with a long-lived recovery key.
 
 ## Nodes
 
@@ -40,7 +40,49 @@ Encrypted outputs for ComfyUI: the server writes only ciphertext that it can't d
 
 - Replace VideoHelperSuite's **Load Video** (needs a file path) and **Video Combine** (writes plaintext to output, or to temp even with saving off) with these. Its processing nodes work unchanged on the frames, audio and `video_info`.
 - Decoded frames are the memory cost: 124 frames at 768×1344 are about 1.5 GB as float32. Whole files are decrypted in memory, which suits clips, not multi-GB videos.
-- `SecureIOEncryptFolder` has a `media` option (`images`, `videos`, `images and videos`). Videos are sealed as their original bytes. The image folder loader skips video files and the video folder loader skips images.
+- `SecureIOEncryptFolder` has a `media` option (`images`, `videos`, `images and videos`, `texts`). Videos are sealed as their original bytes. The image folder loader skips video files and the video folder loader skips images.
+
+### Prompts
+
+Normally the prompt text sits in plaintext in the job JSON, the queue and `/history`. With these nodes the job holds only a `.ceio` name.
+
+| Node | Does |
+|---|---|
+| `SecureIOEncryptedTextEncode` | **Use this one where you can.** It takes `clip` and a text `.ceio`, and decrypts and encodes inside one node, the same way `CLIPTextEncode` does. Outputs `conditioning`, `NAME`, `SHA256`, `KEY_ID`, `INFO`. The text never becomes a value in the graph. |
+| `LoadEncryptedText` | Decrypts to a `STRING` (`text`, then the same `NAME` / `SHA256` / `KEY_ID` / `INFO`), for nodes that need the text itself, such as MiniMax prompt widgets or a saver's `secure_text`. |
+
+- **Making a prompt file (host):**
+  - `SecureIOEncryptFolder` with `media` = `texts`: each UTF-8 `.txt` is sealed to a leaf of its own plus the recovery key.
+  - Or the CLI: `python ceio.py encrypt --text --recipient PUB prompt.txt`.
+  - Text files carry the **text flag** (`FLAG_TEXT` = 4) in the cleartext header, so the folder loaders skip them and the image and video loaders refuse them.
+  - Decoys aren't supported for text.
+- **Why the encode node is better:** when any node fails, ComfyUI puts that node's input values (`current_inputs`) in the error, sends it over the websocket and keeps it in `/history` (`execution.py`). With the encode node the prompt is never a node input. Its own encoder errors are re-raised with only the exception type and the text's SHA256. A `STRING` from `LoadEncryptedText` leaks this way if any node it's wired into fails.
+- **What neither node does:** neither returns the text to the UI, puts it in `INFO` or logs it.
+- **Keys:** the same choices and cert check as the image loader. `delete_leaf_after_use` is on by default, so give each prompt its own leaf (the folder encrypt does). Otherwise a second loader using the same leaf finds it gone.
+- **`secure_text` on both savers** (optional socket): wire `LoadEncryptedText.text` into it to store the real prompt **inside** the ciphertext: a PNG `secure_text` chunk, or MP4 metadata. Without it, the output records only the prompt file's name. It follows `embed_workflow`. `LoadEncryptedImageWithMetadata` returns it in `Metadata RAW`, and `ceio.py decrypt` leaves it out of its printout.
+- **What this doesn't cover:**
+  - Prompt-enhance or LLM nodes (`TextGenerate`, LocalLLM), ShowText and PreviewAny get the text and may display or log it. Keep them out of secure workflows.
+  - The worker holds the plaintext in RAM while it runs.
+  - The executor cache holds the conditioning (or the string) until `POST /free`.
+
+### Decoys and opaque names (CEIO v3, proof of concept)
+
+The idea: leave a key lying around on purpose. Whoever finds it and decrypts gets boring landscapes and moves on. The real images need the leaf (gone after use) or the recovery key (host only).
+
+| Node / input | Does |
+|---|---|
+| `SecureIODecoyKey` | **TEST ONLY.** The decoy key, created once at `SECUREIO_DECOY_KEY` (default `<test root>\private.ceio.json`) and never deleted. Its file and cert don't say "decoy". |
+| `decoy_recipient`, `decoy_folder` (savers, `SecureIOEncryptFolder`) | Seal a second payload for the decoy key: a random picture from `input/<decoy_folder>`, fitted to the real image's size and saved in its format, with no prompt, workflow or provenance. Video files take a decoy video from the same folder, as is. |
+| `opaque_names` | Save as `<24 hex>.ceio` directly in the stage folder. The real name and subfolder are sealed inside, and the loaders return them as `BASE_FILENAME` / `STEM` / `REL_DIR`, so mirrored saving downstream still works. `SecureIOEncryptFolder` also gives leaves neutral names and leaves the real names out of `info`. |
+| `(decoy key)` (loader key choice) | Opens the decoy payload. `(match key_id)` never picks the decoy key, even if it sits in the key dir, and `delete_leaf_after_use` never deletes it. |
+
+**What a v3 file shows:**
+- **Without a key:** the version and that there are 4 slots and 2 payloads of the same length.
+- **With the decoy key:** also the decoy and how much zero padding it has. The padding hints at the other payload's size, which is why decoys are fitted to the real image's size.
+
+Slots and payloads are shuffled. Unused slots are sealed to throwaway keys. A file without a decoy has a random second payload, so v3 files look alike whether or not they have one.
+
+**Limits:** this is camouflage for casual snooping. It doesn't hold up against anyone who reads this repo, the worker (which sees the real image by design) or someone watching ComfyUI's memory. The stage folder name is still cleartext.
 
 | Folder / B2 node | Does |
 |---|---|
@@ -64,7 +106,7 @@ Workflows that run on a remote worker must not contain preview nodes (see the pr
 
 ## Format
 
-`ceio.py` is the CEIO container, usable as a library or a CLI: HPKE X25519 / HKDF-SHA256 / AES-256-GCM sealing a file key, then 64 KiB AES-256-GCM STREAM chunks. v1 has one recipient; v2 has up to 16 (the file key sealed once per recipient), and their key_ids are the only cleartext. Its docstring has the byte layout.
+`ceio.py` is the CEIO container, usable as a library or a CLI: HPKE X25519 / HKDF-SHA256 / AES-256-GCM sealing a file key, then 64 KiB AES-256-GCM STREAM chunks. v1 has one recipient; v2 has up to 16 (the file key sealed once per recipient), and their key_ids are the only cleartext. v3 holds two padded payloads with a file key each; each slot seals a file key plus which payload it opens (CLI: `encrypt ... --decoy FILE --decoy-recipient PUB`). Its docstring has the byte layout.
 
 ## Tests
 

@@ -16,11 +16,22 @@ v2 (several recipients, e.g. a short-lived leaf plus a long-lived recovery key):
     hh = SHA-256(fixed part || all key_ids); HPKE info = b"CEIO-v2" || hh; chunk aad = hh.
     Any one recipient's private key opens the file; the recipients' key_ids are the only cleartext.
 
+v3 (decoy): two payloads, each with its own file key, so one key opens the real image and another a decoy:
+    "CEIO" | 3 u8 | suite u8 | flags u8 | n_slots u8 | n_payloads=2 u8 | chunk_size u32 | payload_len u64  <- 21 bytes
+    key_id 16 * n_slots                         <- real recipients, decoy recipients and filler slots, shuffled
+    slot_blob 81 * n_slots = HPKE enc (32) || HPKE-sealed (file key 32 || payload index 1) (49)
+    payload 0, payload 1, each exactly payload_len bytes (random order; a missing decoy is random bytes)
+    payload plaintext = u32 meta_len | meta JSON | u64 body_len | body | zero padding, padded to one length
+    hh = SHA-256(fixed part || key_ids); HPKE info = b"CEIO-v3" || hh; chunk aad = hh || payload index.
+    Filler slots seal random bytes to throwaway keys, so every slot looks alike; which payload a key opens is
+    only inside its slot. Holding one key shows the slot count and the padded length, nothing else.
+
 Chunk i: nonce = i (11 bytes) || last (0x00/0x01). Nothing descriptive is outside the ciphertext.
 
 CLI:
     ceio.py keygen --export KEYFILE          # TEST ONLY: writes a private key to disk
-    ceio.py encrypt --recipient PUB [--recipient PUB2 ...] IN [--name N] [-o OUT]
+    ceio.py encrypt --recipient PUB [--recipient PUB2 ...] IN [--name N] [-o OUT] [--text]
+                    [--decoy FILE --decoy-recipient PUB]     # v3: the decoy key opens FILE instead
     ceio.py decrypt --key KEYFILE IN [-o OUT]    # any recipient's key
     ceio.py inspect IN
 """
@@ -29,6 +40,8 @@ import base64
 import hashlib
 import json
 import os
+import random
+import secrets
 import struct
 import sys
 
@@ -37,11 +50,15 @@ from cryptography.hazmat.primitives import hpke, serialization
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X25519PublicKey
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-MAGIC, VERSION, VERSION_MULTI, SUITE_X25519_AES256GCM = b"CEIO", 1, 2, 1
-FLAG_INPUT, FLAG_VIDEO = 1, 2
+MAGIC, VERSION, VERSION_MULTI, VERSION_DECOY, SUITE_X25519_AES256GCM = b"CEIO", 1, 2, 3, 1
+FLAG_INPUT, FLAG_VIDEO, FLAG_TEXT = 1, 2, 4   # FLAG_TEXT: a UTF-8 prompt (LoadEncryptedText)
 HEADER = struct.Struct(">4sBBB16sI")          # v1: 27 bytes
 HEADER_V2 = struct.Struct(">4sBBBBI")         # v2 fixed part: 12 bytes
+HEADER_V3 = struct.Struct(">4sBBBBBIQ")       # v3 fixed part: 21 bytes
 HPKE_BLOB_LEN = 32 + 32 + 16
+SLOT_BLOB_LEN = 32 + 33 + 16                  # v3: file key + payload index
+SLOTS_V3 = 4
+HEAD_READ = 4096                              # enough bytes for any header plus its key blocks
 KEY_ID_LEN = 16
 MAX_RECIPIENTS = 16
 CHUNK = 64 * 1024
@@ -121,6 +138,71 @@ def seal(body, meta, recipient_pub, flags=0, key_id=None, chunk_size=CHUNK, extr
     return b"".join([header] + blobs + _chunks(file_key, plain, hh, chunk_size))
 
 
+def _pad_len(n):
+    """Padded plaintext length: steps of 64 KiB, or about 1/16 of the size for large files."""
+    step = max(CHUNK, 1 << (n // 16).bit_length())
+    return max(1, -(-n // step)) * step
+
+
+def _v3_plain(body, meta):
+    mj = json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode()
+    return struct.pack(">I", len(mj)) + mj + struct.pack(">Q", len(body)) + body
+
+
+def seal_decoy(body, meta, recipients, decoy=None, flags=0, chunk_size=CHUNK, slots=SLOTS_V3):
+    """v3: `body`/`meta` open with any of `recipients` (X25519 public keys); `decoy` = (body, meta, [public keys])
+    opens with the decoy keys instead. Without a decoy the second payload is random bytes, so a v3 file never shows
+    whether it has one. Slots beyond the real recipients are filled with throwaway keys."""
+    real = _v3_plain(body, meta)
+    fake = _v3_plain(decoy[0], decoy[1]) if decoy else None
+    real_pubs, fake_pubs = list(recipients), list(decoy[2]) if decoy else []
+    if not real_pubs or (decoy and not fake_pubs):
+        raise CeioError("each payload needs at least one recipient")
+    if len(real_pubs) + len(fake_pubs) > slots or slots > MAX_RECIPIENTS:
+        raise CeioError(f"{len(real_pubs) + len(fake_pubs)} recipients don't fit in {slots} slots")
+    plain_len = _pad_len(max(len(real), len(fake or b"")))
+    n_chunks = -(-plain_len // chunk_size)
+    payload_len = plain_len + n_chunks * TAG
+    real_idx = secrets.randbelow(2)
+    entries = [(p, real_idx, True) for p in real_pubs] + [(p, 1 - real_idx, True) for p in fake_pubs]
+    entries += [(X25519PrivateKey.generate().public_key(), secrets.randbelow(2), False)
+                for _ in range(slots - len(entries))]
+    random.SystemRandom().shuffle(entries)
+    ids = [key_id_for(public_bytes(p)) for p, _, _ in entries]
+    if len(set(ids)) != len(ids):
+        raise CeioError("the same key is listed twice as a recipient")
+    header = HEADER_V3.pack(MAGIC, VERSION_DECOY, SUITE_X25519_AES256GCM, flags, slots, 2, chunk_size,
+                            payload_len) + b"".join(ids)
+    hh = hashlib.sha256(header).digest()
+    file_keys = [AESGCM.generate_key(256), AESGCM.generate_key(256)]
+    blobs = [_SUITE.encrypt((file_keys[i] if real_slot else os.urandom(32)) + bytes([i]), p, info=b"CEIO-v3" + hh)
+             for p, i, real_slot in entries]
+    assert all(len(b) == SLOT_BLOB_LEN for b in blobs)
+    payloads = [None, None]
+    for i, plain in ((real_idx, real), (1 - real_idx, fake)):
+        if plain is None:
+            payloads[i] = os.urandom(payload_len)       # indistinguishable from ciphertext
+        else:
+            payloads[i] = b"".join(_chunks(file_keys[i], plain + bytes(plain_len - len(plain)), hh + bytes([i]),
+                                           chunk_size))
+        assert len(payloads[i]) == payload_len
+    return b"".join([header] + blobs + payloads)
+
+
+def _open_chunks(file_key, payload, step, aad):
+    aead = AESGCM(file_key)
+    if not payload:
+        raise CeioError("no payload")
+    n = -(-len(payload) // step)
+    parts = []
+    for i in range(n):
+        try:
+            parts.append(aead.decrypt(_nonce(i, i == n - 1), payload[i * step:(i + 1) * step], aad))
+        except InvalidTag:
+            raise CeioError(f"chunk {i} failed authentication (tampered, reordered or truncated)") from None
+    return b"".join(parts)
+
+
 def read_header(data):
     """Cleartext header fields. `key_id` is the first recipient; `key_ids` lists all of them."""
     if len(data) < 6:
@@ -143,20 +225,62 @@ def read_header(data):
         if len(data) < header_len + HPKE_BLOB_LEN * n + TAG:
             raise CeioError("file too short for CEIO")
         key_ids = [data[HEADER_V2.size + KEY_ID_LEN * i:HEADER_V2.size + KEY_ID_LEN * (i + 1)].hex() for i in range(n)]
+    elif ver == VERSION_DECOY:
+        if len(data) < HEADER_V3.size:
+            raise CeioError("file too short for CEIO")
+        _, _, suite, flags, n, n_payloads, chunk_size, payload_len = HEADER_V3.unpack_from(data)
+        if not 1 <= n <= MAX_RECIPIENTS or n_payloads != 2:
+            raise CeioError(f"bad slot / payload count {n} / {n_payloads}")
+        header_len = HEADER_V3.size + KEY_ID_LEN * n
+        if len(data) < header_len + SLOT_BLOB_LEN * n:
+            raise CeioError("file too short for CEIO")
+        key_ids = [data[HEADER_V3.size + KEY_ID_LEN * i:HEADER_V3.size + KEY_ID_LEN * (i + 1)].hex() for i in range(n)]
     else:
         raise CeioError(f"unsupported CEIO version {ver}")
     if suite != SUITE_X25519_AES256GCM:
         raise CeioError(f"unsupported CEIO suite {suite}")
     if not 1024 <= chunk_size <= 1 << 24:
         raise CeioError(f"bad chunk size {chunk_size}")
-    return {"version": ver, "suite": suite, "flags": flags, "key_id": key_ids[0], "key_ids": key_ids,
-            "recipients": n, "chunk_size": chunk_size, "header_len": header_len}
+    h = {"version": ver, "suite": suite, "flags": flags, "key_id": key_ids[0], "key_ids": key_ids,
+         "recipients": n, "chunk_size": chunk_size, "header_len": header_len}
+    if ver == VERSION_DECOY:
+        h.update(payloads=n_payloads, payload_len=payload_len)
+    return h
+
+
+def _open_v3(data, h, private_key):
+    header = data[:h["header_len"]]
+    hh = hashlib.sha256(header).digest()
+    mine = key_id_for(public_bytes(private_key.public_key())).hex()
+    if mine not in h["key_ids"]:
+        raise CeioError(f"this key (key_id {mine}) is not one of the file's recipients {h['key_ids']}")
+    at = h["header_len"] + SLOT_BLOB_LEN * h["key_ids"].index(mine)
+    try:
+        slot = _SUITE.decrypt(data[at:at + SLOT_BLOB_LEN], private_key, info=b"CEIO-v3" + hh)
+    except Exception:
+        raise CeioError("cannot decrypt: wrong key, or header / key block altered") from None
+    file_key, idx = slot[:32], slot[32]
+    if len(slot) != 33 or idx > 1:
+        raise CeioError("bad key slot")
+    start = h["header_len"] + SLOT_BLOB_LEN * h["recipients"] + idx * h["payload_len"]
+    if len(data) != h["header_len"] + SLOT_BLOB_LEN * h["recipients"] + 2 * h["payload_len"]:
+        raise CeioError("file length doesn't match its header (truncated or extended)")
+    plain = _open_chunks(file_key, data[start:start + h["payload_len"]], h["chunk_size"] + TAG, hh + bytes([idx]))
+    (ml,) = struct.unpack_from(">I", plain)
+    if 4 + ml + 8 > len(plain):
+        raise CeioError("bad metadata length")
+    (bl,) = struct.unpack_from(">Q", plain, 4 + ml)
+    if 12 + ml + bl > len(plain):
+        raise CeioError("bad body length")
+    return json.loads(plain[4:4 + ml]), plain[12 + ml:12 + ml + bl]
 
 
 def open_(data, private_key):
     """-> (meta dict, body bytes). Raises CeioError on any tampering or wrong key.
     For v2, the key may be any of the recipients."""
     h = read_header(data)
+    if h["version"] == VERSION_DECOY:
+        return _open_v3(data, h, private_key)
     header = data[:h["header_len"]]
     hh = hashlib.sha256(header).digest()
     if h["version"] == VERSION:
@@ -174,18 +298,7 @@ def open_(data, private_key):
         file_key = _SUITE.decrypt(blob, private_key, info=info)
     except Exception:
         raise CeioError("cannot decrypt: wrong key, or header / key block altered") from None
-    aead, step = AESGCM(file_key), h["chunk_size"] + TAG
-    payload = data[payload_at:]
-    if not payload:
-        raise CeioError("no payload")
-    n = -(-len(payload) // step)
-    parts = []
-    for i in range(n):
-        try:
-            parts.append(aead.decrypt(_nonce(i, i == n - 1), payload[i * step:(i + 1) * step], hh))
-        except InvalidTag:
-            raise CeioError(f"chunk {i} failed authentication (tampered, reordered or truncated)") from None
-    plain = b"".join(parts)
+    plain = _open_chunks(file_key, data[payload_at:], h["chunk_size"] + TAG, hh)
     (ml,) = struct.unpack_from(">I", plain)
     if 4 + ml > len(plain):
         raise CeioError("bad metadata length")
@@ -210,6 +323,9 @@ def main(argv=None):
     e.add_argument("input")
     e.add_argument("--name", help="name stored inside the ciphertext (default: input file name)")
     e.add_argument("-o", "--output")
+    e.add_argument("--text", action="store_true", help="IN is a UTF-8 prompt: set the text flag (LoadEncryptedText)")
+    e.add_argument("--decoy", help="v3: a decoy file that --decoy-recipient's key opens instead")
+    e.add_argument("--decoy-recipient", action="append", default=[], help="base64 X25519 public key (repeatable)")
     d = sub.add_parser("decrypt")
     d.add_argument("--key", required=True)
     d.add_argument("input")
@@ -228,12 +344,25 @@ def main(argv=None):
                            "public": pub}, f)
             print(pub)
         elif a.cmd == "encrypt":
-            body = open(a.input, "rb").read()
+            with open(a.input, "rb") as f:
+                body = f.read()
             name = a.name or os.path.basename(a.input)
             out = a.output or a.input + ".ceio"
             pubs = [parse_public(r) for r in a.recipient]
+            flags, meta = 0, {"name": name}
+            if a.text:
+                body.decode("utf-8-sig")                     # refuse non-UTF-8 before sealing
+                flags, meta["mime"] = FLAG_TEXT, "text/plain; charset=utf-8"
+            if bool(a.decoy) != bool(a.decoy_recipient):
+                raise CeioError("--decoy and --decoy-recipient go together")
+            if a.decoy:
+                decoy = (open(a.decoy, "rb").read(), {"name": os.path.basename(a.decoy)},
+                         [parse_public(r) for r in a.decoy_recipient])
+                sealed = seal_decoy(body, meta, pubs, decoy, flags=flags)
+            else:
+                sealed = seal(body, meta, pubs[0], flags=flags, extra_recipients=pubs[1:])
             with open(out, "xb") as f:
-                f.write(seal(body, {"name": name}, pubs[0], extra_recipients=pubs[1:]))
+                f.write(sealed)
             print(out)
         elif a.cmd == "decrypt":
             meta, body = open_(open(a.input, "rb").read(), _load_key(a.key))
@@ -241,11 +370,11 @@ def main(argv=None):
             with open(out, "xb") as f:
                 f.write(body)
             print(out)
-            print(json.dumps({k: v for k, v in meta.items() if k not in ("prompt", "workflow")}, ensure_ascii=False))
+            print(json.dumps({k: v for k, v in meta.items() if k not in ("prompt", "workflow", "secure_text")}, ensure_ascii=False))
         elif a.cmd == "inspect":
             with open(a.input, "rb") as f:
-                print(json.dumps(read_header(f.read(HEADER_V2.size + (KEY_ID_LEN + HPKE_BLOB_LEN) * MAX_RECIPIENTS + TAG))))
-    except (CeioError, FileExistsError, OSError) as ex:
+                print(json.dumps(read_header(f.read(HEAD_READ))))
+    except (CeioError, FileExistsError, OSError, UnicodeDecodeError) as ex:
         print(f"ceio: {ex}", file=sys.stderr)
         return 1
     return 0

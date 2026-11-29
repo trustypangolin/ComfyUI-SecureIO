@@ -17,7 +17,8 @@ from PIL.PngImagePlugin import PngInfo
 
 import folder_paths
 
-from . import ceio
+from . import ceio, decoy
+from .decoy import DECOY_INPUTS
 from .paths import IF_EXISTS_OPTIONS, clean_name_part, stage_output_path, write_atomic
 
 try:
@@ -95,7 +96,16 @@ OPTIONAL_INPUTS = {
     "original_sha256": ("STRING", {"forceInput": True, "tooltip": "ORIGINAL_SHA256 from the loader; sealed into 'restore' (null when empty)."}),
     "require_original": ("BOOLEAN", {"default": False, "tooltip": "Raise and save nothing when original or original_sha256 is empty."}),
     "recovery_recipient": ("STRING", {"forceInput": True, "tooltip": "Optional second X25519 public key (base64), e.g. the recovery key: the file is then CEIO v2 and either key opens it."}),
+    "secure_text": ("STRING", {"forceInput": True, "tooltip": "A prompt from Load Encrypted Text: stored INSIDE the ciphertext (with embed_workflow), so the output records the real prompt and not only the .ceio name in the job."}),
+    **DECOY_INPUTS,
 }
+
+
+def _target(stage, mirror_dir, name, opaque):
+    """(path, meta extras). Opaque: <random>.ceio in the stage folder, with the subfolder sealed inside."""
+    if opaque:
+        return stage_output_path(stage, "", decoy.opaque_name()), {"rel_dir": mirror_dir.strip()}
+    return stage_output_path(stage, mirror_dir, name + ".ceio"), {}
 
 
 def _recipients(recipient, recovery_recipient):
@@ -120,12 +130,14 @@ class SaveEncryptedImageWithFilename:
 
     def save(self, images, recipient, stage, mirror_dir, stem, if_exists="error", embed_workflow=True,
              suffix="", extra_metadata="", original=None, original_sha256=None, require_original=False,
-             recovery_recipient=None, prompt=None, extra_pnginfo=None):
+             recovery_recipient=None, decoy_recipient=None, decoy_folder="decoys", opaque_names=False,
+             secure_text=None, prompt=None, extra_pnginfo=None):
         pub, extra = _recipients(recipient, recovery_recipient)
         restore = _restore(extra_metadata, original, original_sha256, require_original,
                            "/".join(p for p in (mirror_dir.strip(), stem + suffix) if p))
         names = _names(stem, suffix, "png", len(images))
-        paths = [stage_output_path(stage, mirror_dir, n + ".ceio") for n in names]
+        targets = [_target(stage, mirror_dir, n, opaque_names) for n in names]
+        paths = [t[0] for t in targets]
         _check_targets(paths, if_exists)
 
         info = PngInfo()
@@ -134,16 +146,19 @@ class SaveEncryptedImageWithFilename:
                 info.add_text("prompt", json.dumps(prompt))
             for key, value in (extra_pnginfo or {}).items():
                 info.add_text(key, json.dumps(value))
+            if secure_text is not None:
+                info.add_text("secure_text", secure_text)
         info.add_text("restore", json.dumps(restore))
 
         ui = []
-        for image, name, path in zip(images, names, paths):
+        for image, name, (path, extras) in zip(images, names, targets):
             arr = np.clip(np.round(image.cpu().numpy() * 255.0), 0, 255).astype(np.uint8)
             buf = io.BytesIO()
             Image.fromarray(arr).save(buf, format="PNG", pnginfo=info, compress_level=4)
             meta = {"name": name, "mime": "image/png", "width": int(arr.shape[1]), "height": int(arr.shape[0]),
-                    "restore": restore}
-            write_atomic(path, ceio.seal(buf.getvalue(), meta, pub, extra_recipients=extra), if_exists)
+                    "restore": restore, **extras}
+            fake = decoy.make_decoy(decoy_folder, decoy_recipient, False, arr.shape[1], arr.shape[0], ".png")
+            write_atomic(path, decoy.seal(buf.getvalue(), meta, pub, extra, 0, fake, opaque_names), if_exists)
             buf.close()
             ui.append(_ui_entry(path))
         return {"ui": {"ceio": ui}, "result": ("\n".join(paths),)}
@@ -172,7 +187,8 @@ class SaveEncryptedVideoWithFilename:
 
     def save(self, recipient, stage, mirror_dir, stem, if_exists="error", embed_workflow=True, video=None,
              images=None, audio=None, fps=24.0, crf=19, suffix="", extra_metadata="", original=None,
-             original_sha256=None, require_original=False, recovery_recipient=None, prompt=None, extra_pnginfo=None):
+             original_sha256=None, require_original=False, recovery_recipient=None, decoy_recipient=None,
+             decoy_folder="decoys", opaque_names=False, secure_text=None, prompt=None, extra_pnginfo=None):
         from fractions import Fraction
 
         from comfy_api.latest import InputImpl, Types
@@ -186,7 +202,7 @@ class SaveEncryptedVideoWithFilename:
         restore = _restore(extra_metadata, original, original_sha256, require_original,
                            "/".join(p for p in (mirror_dir.strip(), stem + suffix) if p))
         (name,) = _names(stem, suffix, "mp4", 1)
-        path = stage_output_path(stage, mirror_dir, name + ".ceio")
+        path, extras = _target(stage, mirror_dir, name, opaque_names)
         _check_targets([path], if_exists)
 
         metadata = {}
@@ -194,14 +210,17 @@ class SaveEncryptedVideoWithFilename:
             metadata.update(extra_pnginfo or {})
             if prompt is not None:
                 metadata["prompt"] = prompt
+            if secure_text is not None:
+                metadata["secure_text"] = secure_text
         metadata["restore"] = restore
 
         buf = io.BytesIO()   # never a file: the plaintext MP4 exists only in RAM
         video.save_to(buf, format=Types.VideoContainer.MP4, codec=Types.VideoCodec.H264, metadata=metadata,
                       crf=float(crf))
         w, h = video.get_dimensions()
-        meta = {"name": name, "mime": "video/mp4", "width": int(w), "height": int(h), "restore": restore}
-        write_atomic(path, ceio.seal(buf.getvalue(), meta, pub, flags=ceio.FLAG_VIDEO, extra_recipients=extra),
+        meta = {"name": name, "mime": "video/mp4", "width": int(w), "height": int(h), "restore": restore, **extras}
+        fake = decoy.make_decoy(decoy_folder, decoy_recipient, True, w, h, ".mp4")
+        write_atomic(path, decoy.seal(buf.getvalue(), meta, pub, extra, ceio.FLAG_VIDEO, fake, opaque_names),
                      if_exists)
         buf.close()
         return {"ui": {"ceio": [_ui_entry(path)]}, "result": (path,)}

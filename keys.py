@@ -23,7 +23,7 @@ from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
 from cryptography.x509.oid import NameOID
 
 from . import ceio
-from .loaders import key_dir, recovery_key_path
+from .loaders import decoy_key_path, key_dir, recovery_key_path
 
 CATEGORY = "SecureIO"
 UTC = dt.timezone.utc
@@ -145,29 +145,62 @@ class SecureIOTestRecoveryKey:
         return os.path.getmtime(p) if os.path.exists(p) else float("nan")
 
     def get(self):
-        key_path = recovery_key_path()
-        crt_path = key_path[:-len(".ceio.json")] + ".crt"
-        if os.path.exists(crt_path):
-            # Normal case: public material only. Neither the recovery private key nor the root key is read.
-            title = "TEST recovery key (existing; read from its cert, private key not touched)"
-            root_cert = _load_root_cert()
-            with open(crt_path, "rb") as f:
-                cert = x509.load_pem_x509_certificate(f.read())
-            cert.verify_directly_issued_by(root_cert)
-            recipient = base64.b64encode(ceio.public_bytes(cert.public_key())).decode()
-        elif os.path.exists(key_path):
-            raise ValueError(f"{key_path} exists but its cert {crt_path} is missing; restore the cert first")
-        else:
-            title = "TEST recovery key (created now)"
-            root_key, root_cert = _load_root()   # only on creation: the cert has to be signed
-            sk = X25519PrivateKey.generate()
-            cert = _x25519_cert(root_key, root_cert, "CEIO test recovery", sk, dt.timedelta(days=3650))
-            recipient = _write_key(key_path, crt_path, sk, cert, "TEST RECOVERY KEY - host disk, test only")
-        info = _summary(title, cert, root_cert, recipient, key_path, crt_path)
-        return (recipient, ceio.key_id_for(base64.b64decode(recipient)).hex(), info)
+        return _long_lived(recovery_key_path(), "TEST recovery key", "CEIO test recovery",
+                           "TEST RECOVERY KEY - host disk, test only")
+
+
+def _long_lived(key_path, label, cn, warning):
+    """A key created once (signed by the test root) and reused. After creation only its .crt is read."""
+    crt_path = key_path[:-len(".ceio.json")] + ".crt"
+    if os.path.exists(crt_path):
+        # Normal case: public material only. Neither the private key nor the root key is read.
+        title = f"{label} (existing; read from its cert, private key not touched)"
+        root_cert = _load_root_cert()
+        with open(crt_path, "rb") as f:
+            cert = x509.load_pem_x509_certificate(f.read())
+        cert.verify_directly_issued_by(root_cert)
+        recipient = base64.b64encode(ceio.public_bytes(cert.public_key())).decode()
+    elif os.path.exists(key_path):
+        raise ValueError(f"{key_path} exists but its cert {crt_path} is missing; restore the cert first")
+    else:
+        title = f"{label} (created now)"
+        root_key, root_cert = _load_root()   # only on creation: the cert has to be signed
+        os.makedirs(os.path.dirname(key_path), exist_ok=True)
+        sk = X25519PrivateKey.generate()
+        cert = _x25519_cert(root_key, root_cert, cn, sk, dt.timedelta(days=3650))
+        recipient = _write_key(key_path, crt_path, sk, cert, warning)
+    info = _summary(title, cert, root_cert, recipient, key_path, crt_path)
+    return (recipient, ceio.key_id_for(base64.b64decode(recipient)).hex(), info)
+
+
+class SecureIODecoyKey:
+    """The bait: a key left where it can be found (SECUREIO_DECOY_KEY, default <test root>\\private.ceio.json).
+    Nothing in the file or its cert says 'decoy'. Wire recipient to a saver's decoy_recipient."""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {"required": {}}
+
+    RETURN_TYPES = ("STRING", "STRING", "STRING")
+    RETURN_NAMES = ("recipient", "key_id", "info")
+    FUNCTION = "get"
+    CATEGORY = CATEGORY
+    DESCRIPTION = ("TEST ONLY. The decoy key (created on first use, never deleted). Files saved with its recipient "
+                   "as decoy_recipient open to a decoy picture with this key, and to the real image only with the "
+                   "leaf or recovery key.")
+
+    @classmethod
+    def IS_CHANGED(cls):
+        p = decoy_key_path()[:-len(".ceio.json")] + ".crt"
+        return os.path.getmtime(p) if os.path.exists(p) else float("nan")
+
+    def get(self):
+        return _long_lived(decoy_key_path(), "TEST decoy key", "photos", "private key - keep safe")
 
 
 NODE_CLASS_MAPPINGS = {"SecureIOIssueTestLeaf": SecureIOIssueTestLeaf,
-                       "SecureIOTestRecoveryKey": SecureIOTestRecoveryKey}
+                       "SecureIOTestRecoveryKey": SecureIOTestRecoveryKey,
+                       "SecureIODecoyKey": SecureIODecoyKey}
 NODE_DISPLAY_NAME_MAPPINGS = {"SecureIOIssueTestLeaf": "SecureIO: Issue Test Leaf (TEST ONLY)",
-                              "SecureIOTestRecoveryKey": "SecureIO: Test Recovery Key (TEST ONLY)"}
+                              "SecureIOTestRecoveryKey": "SecureIO: Test Recovery Key (TEST ONLY)",
+                              "SecureIODecoyKey": "SecureIO: Decoy Key (TEST ONLY)"}

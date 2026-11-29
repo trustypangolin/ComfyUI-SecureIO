@@ -48,8 +48,9 @@ IMAGE_WIRED = "(use ceio_path)"
 KEY_MATCH = "(match key_id)"
 KEY_RECOVERY = "(recovery key)"
 KEY_WIRED = "(use key_file)"
+KEY_DECOY = "(decoy key)"
 NO_KEYS = KEY_WIRED   # older name
-_PSEUDO_KEYS = (KEY_MATCH, KEY_RECOVERY, KEY_WIRED)
+_PSEUDO_KEYS = (KEY_MATCH, KEY_RECOVERY, KEY_WIRED, KEY_DECOY)
 _SHA_RE = re.compile(r"^[0-9a-f]{64}$")
 _EXCLUDED_DIRS = {".stfolder", ".stversions", "_trash", "__pycache__"}
 
@@ -70,11 +71,23 @@ def recovery_key_path():
     return os.path.abspath(os.environ.get("SECUREIO_RECOVERY_KEY", os.path.join(_test_root(), "recovery.ceio.json")))
 
 
+def decoy_key_path():
+    """The decoy key: left where it can be found, on purpose. It opens only the decoy payload of v3 files."""
+    return os.path.abspath(os.environ.get("SECUREIO_DECOY_KEY", os.path.join(_test_root(), "private.ceio.json")))
+
+
+def _decoy_key_id():
+    try:
+        return _key_file_id(decoy_key_path())
+    except (OSError, ValueError, KeyError):
+        return None
+
+
 def _list_keys():
     d = key_dir()
     found = sorted(f for f in os.listdir(d) if f.endswith(".ceio.json") and os.path.isfile(os.path.join(d, f))) \
         if os.path.isdir(d) else []
-    return [KEY_MATCH, KEY_RECOVERY, KEY_WIRED] + found
+    return [KEY_MATCH, KEY_RECOVERY, KEY_WIRED, KEY_DECOY] + found
 
 
 def _key_file_id(path):
@@ -85,10 +98,13 @@ def _key_file_id(path):
 
 
 def _match_key(key_ids):
-    """The first key file in the key dir whose public key is one of the file's recipients."""
+    """The first key file in the key dir whose public key is one of the file's recipients. The decoy key is never
+    matched, even if it sits in the key dir: '(match key_id)' always means the real image."""
+    decoy_id = _decoy_key_id()
     for path in sorted(glob.glob(os.path.join(key_dir(), "*.ceio.json"))):
         try:
-            if _key_file_id(path) in key_ids:
+            kid = _key_file_id(path)
+            if kid in key_ids and kid != decoy_id:
                 return path
         except (OSError, ValueError, KeyError):
             continue
@@ -134,6 +150,10 @@ def open_sealed(path, data, header, key, key_file=None):
         key_path, how = recovery_key_path(), "recovery key"
         if not os.path.isfile(key_path):
             raise ceio.CeioError(f"no recovery key at {key_path}")
+    elif key == KEY_DECOY:
+        key_path, how = decoy_key_path(), "decoy key"
+        if not os.path.isfile(key_path):
+            raise ceio.CeioError(f"no decoy key at {key_path}")
     else:
         key_path, how = _resolve_key(key), "picked in dropdown"
     cert_line = check_cert(key_path)          # chain / usage / same key: refuse before decrypting
@@ -151,6 +171,12 @@ def wipe_leaf(key_path):
     dir, never the recovery key. Returns a line for INFO. Note: on an SSD the overwrite doesn't guarantee the
     old bytes are gone; that's why leaves belong on a RAM disk (or in memory only)."""
     key_path = os.path.abspath(key_path)
+    try:
+        kid = _key_file_id(key_path)
+    except (OSError, ValueError, KeyError):
+        kid = None
+    if key_path == decoy_key_path() or (kid is not None and kid == _decoy_key_id()):
+        return "kept (the decoy key stays where it is, on purpose)"
     if os.path.dirname(key_path) != key_dir() or key_path == recovery_key_path():
         return f"kept ({os.path.basename(key_path)} is not a leaf in {key_dir()})"
     done = []
@@ -237,6 +263,28 @@ def _carried_original(restore):
     return "", ""
 
 
+def sealed_names(path, meta, header):
+    """(plain file name, sealed rel_dir). For v3 files the name inside the ciphertext wins (the file on disk may
+    be an opaque token); older files use their own name minus '.ceio'. Both are sanitised."""
+    plain = os.path.basename(path)[:-len(".ceio")]
+    rel = ""
+    if header["version"] == ceio.VERSION_DECOY:
+        name = meta.get("name")
+        if isinstance(name, str) and name.strip() and os.path.basename(name.replace("\\", "/")) == name \
+                and name not in (".", ".."):
+            plain = name
+        r = meta.get("rel_dir")
+        if isinstance(r, str) and r.strip():
+            parts = [p for p in r.replace("\\", "/").split("/") if p not in ("", ".")]
+            if ".." not in parts and not re.match(r"^[A-Za-z]:", r):
+                rel = "/".join(parts)
+    return plain, rel
+
+
+def join_rel(*parts):
+    return "/".join(p for p in parts if p and p != ".")
+
+
 def _resolve_ceio_path(value):
     """A wired path (e.g. a saver's saved_path): one .ceio file inside the input or output folder."""
     value = (value or "").strip()
@@ -257,7 +305,7 @@ class LoadEncryptedImageWithMetadata:
         return {
             "required": {
                 "image": (_list_ceio_inputs(), {"tooltip": "A .ceio file under the input folder (ignored when ceio_path is wired)."}),
-                "key": (_list_keys(), {"tooltip": "(match key_id): the R:\\leaf key that is one of the file's recipients. (recovery key): the long-lived recovery key. Or pick a *.ceio.json. Ignored when key_file is wired. The key's .crt must chain to the root."}),
+                "key": (_list_keys(), {"tooltip": "(match key_id): the R:\\leaf key that is one of the file's recipients. (recovery key): the long-lived recovery key. (decoy key): the decoy key, which opens a v3 file's decoy. Or pick a *.ceio.json. Ignored when key_file is wired. The key's .crt must chain to the root."}),
                 "delete_leaf_after_use": ("BOOLEAN", {"default": True, "tooltip": "After a successful decrypt, delete the leaf key file and its .crt from the key dir (it isn't needed again: savers seal with public keys). Never touches the recovery key or anything outside the key dir."}),
             },
             "optional": {
@@ -286,6 +334,8 @@ class LoadEncryptedImageWithMetadata:
         header = ceio.read_header(data)
         if header["flags"] & ceio.FLAG_VIDEO:
             raise ValueError(f"{os.path.basename(path)} holds a video, not an image")
+        if header["flags"] & ceio.FLAG_TEXT:
+            raise ValueError(f"{os.path.basename(path)} holds text, not an image; use Load Encrypted Text")
         meta, body, key_path, key_pub_id, cert_line, how = open_sealed(path, data, header, key, key_file)
 
         img = Image.open(io.BytesIO(body))
@@ -294,14 +344,13 @@ class LoadEncryptedImageWithMetadata:
         width, height = img.size
         tensor, mask = _to_tensors(img)
 
-        plain_name = os.path.basename(path)[:-len(".ceio")]
+        plain_name, sealed_rel = sealed_names(path, meta, header)
         base_dir = os.path.dirname(path)
-        rel = os.path.relpath(base_dir, base).replace("\\", "/")
-        rel_dir = "" if rel == "." else rel
+        rel_dir = join_rel(os.path.relpath(base_dir, base).replace("\\", "/"), sealed_rel)
         restore = meta.get("restore") if isinstance(meta.get("restore"), dict) else {}
         metadata["fileinfo"] = {"filename": path.replace("\\", "/"), "base_filename": plain_name,
                                 "resolution": f"{width}x{height}", "encrypted": True,
-                                "key_id": key_pub_id, "recipients": header["key_ids"]}
+                                "key_id": key_pub_id, "recipients": header["key_ids"], "sealed_rel_dir": sealed_rel}
         sha = hashlib.sha256(body).hexdigest()
         wiped = wipe_leaf(key_path) if delete_leaf_after_use else "kept (delete_leaf_after_use off)"
         info = "\n".join([
@@ -364,17 +413,19 @@ class SecureIOInspectCeio:
     def inspect(self, ceio_path):
         path, _ = _resolve_ceio_path(ceio_path)
         with open(path, "rb") as f:
-            head = f.read(ceio.HEADER_V2.size + (ceio.KEY_ID_LEN + ceio.HPKE_BLOB_LEN) * ceio.MAX_RECIPIENTS + ceio.TAG)
+            head = f.read(ceio.HEAD_READ)
         h = ceio.read_header(head)
         local = {}
-        for kp in glob.glob(os.path.join(key_dir(), "*.ceio.json")) + [recovery_key_path()]:
+        for kp in glob.glob(os.path.join(key_dir(), "*.ceio.json")) + [recovery_key_path(), decoy_key_path()]:
             try:
                 local[_key_file_id(kp)] = kp
             except (OSError, ValueError, KeyError):
                 pass
         lines = [f"header only (no key used): {path}",
-                 f"CEIO v{h['version']}, {h['recipients']} recipient(s), flags {h['flags']}, "
-                 f"{os.path.getsize(path)} bytes"]
+                 f"CEIO v{h['version']}, {h['recipients']} {'slot' if h['version'] == 3 else 'recipient'}(s), "
+                 f"flags {h['flags']}, {os.path.getsize(path)} bytes"
+                 + (f", 2 payloads of {h['payload_len']} bytes (which key opens which is sealed)"
+                    if h["version"] == 3 else "")]
         for k in h["key_ids"]:
             lines.append(f"recipient : {k}   -> {local.get(k, 'no matching key on this host')}")
         return ("\n".join(lines), "\n".join(h["key_ids"]))

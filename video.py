@@ -24,9 +24,9 @@ import folder_paths
 
 from . import ceio
 from .batch import _resolve_folder, ceio_files
-from .loaders import (IMAGE_WIRED, KEY_MATCH, KEY_RECOVERY, _PSEUDO_KEYS, _carried_original,
-                      _list_ceio_inputs, _list_keys, _resolve_ceio_path, _resolve_input, _resolve_key, open_sealed,
-                      wipe_leaf)
+from .loaders import (IMAGE_WIRED, KEY_DECOY, KEY_MATCH, KEY_RECOVERY, _PSEUDO_KEYS, _carried_original,
+                      _list_ceio_inputs, _list_keys, _resolve_ceio_path, _resolve_input, _resolve_key, join_rel,
+                      open_sealed, sealed_names, wipe_leaf)
 
 CATEGORY = "SecureIO"
 SILENT_RATE = 44100
@@ -98,7 +98,7 @@ def load_one(path, base, key, key_file, delete_leaf_after_use, frame_load_cap, s
     with open(path, "rb") as f:
         data = f.read()
     header = ceio.read_header(data)
-    if not header["flags"] & ceio.FLAG_VIDEO:
+    if header["flags"] & ceio.FLAG_TEXT or not header["flags"] & ceio.FLAG_VIDEO:
         raise ValueError(f"{os.path.basename(path)} holds an image, not a video; use Load Encrypted Image")
     meta, body, key_path, key_id, cert_line, how = open_sealed(path, data, header, key, key_file)
     del data
@@ -106,13 +106,13 @@ def load_one(path, base, key, key_file, delete_leaf_after_use, frame_load_cap, s
     video = InputImpl.VideoFromFile(io.BytesIO(body))
     sha = hashlib.sha256(body).hexdigest()
     wiped = wipe_leaf(key_path) if delete_leaf_after_use else "kept (delete_leaf_after_use off)"
-    plain = os.path.basename(path)[:-len(".ceio")]
-    rel = os.path.relpath(os.path.dirname(path), base).replace("\\", "/")
+    plain, sealed_rel = sealed_names(path, meta, header)
+    rel = join_rel(os.path.relpath(os.path.dirname(path), base).replace("\\", "/"), sealed_rel)
     restore = meta.get("restore") if isinstance(meta.get("restore"), dict) else {}
     info = "\n".join([
         "decrypted and decoded in memory (nothing plaintext written)",
         f"file      : {path}",
-        f"header    : CEIO v{header['version']}, {header['recipients']} recipient(s), video",
+        f"header    : CEIO v{header['version']}, {header['recipients']} slot(s), video",
         *[f"recipient : {k}{'   <== opened with this key' if k == key_id else ''}" for k in header["key_ids"]],
         f"key file  : {key_path} ({how})",
         f"cert      : {cert_line}",
@@ -124,7 +124,7 @@ def load_one(path, base, key, key_file, delete_leaf_after_use, frame_load_cap, s
         f"restore   : {restore}",
     ])
     return (video, images, audio, fps, int(images.shape[0]), vinfo, plain, plain.rsplit(".", 1)[0],
-            "" if rel == "." else rel, sha, *_carried_original(restore), key_id, info)
+            rel, sha, *_carried_original(restore), key_id, info)
 
 
 class LoadEncryptedVideo:
@@ -190,7 +190,7 @@ class LoadEncryptedVideoFromFolder:
             "recursive": ("BOOLEAN", {"default": True}),
             "index": ("INT", {"default": 0, "min": 0, "max": 1000000, "control_after_generate": True,
                               "tooltip": "Which video (sorted by path). Set to increment and queue one run per video."}),
-            "key": ([KEY_MATCH, KEY_RECOVERY], {}),
+            "key": ([KEY_MATCH, KEY_RECOVERY, KEY_DECOY], {}),
             "delete_leaf_after_use": ("BOOLEAN", {"default": True}),
             **FRAME_INPUTS,
         }}

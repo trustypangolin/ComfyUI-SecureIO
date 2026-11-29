@@ -577,6 +577,326 @@ class VideoTest(unittest.TestCase):
         self.assertEqual(imgs[3], ["still"])                               # the image folder loader skips videos
 
 
+class DecoyTest(unittest.TestCase):
+    """CEIO v3: the leaf / recovery key opens the real image, the decoy key a landscape; opaque names."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.root = tempfile.mkdtemp(dir=SCRATCH)
+        cls.out, cls.inp, cls.keys, cls.ca = (os.path.join(cls.root, d) for d in ("output", "input", "keys", "ca"))
+        for d in (cls.out, cls.inp, cls.keys):
+            os.makedirs(d)
+        folder_paths.set_output_directory(cls.out)
+        folder_paths.set_input_directory(cls.inp)
+        os.environ.update(SECUREIO_KEY_DIR=cls.keys, SECUREIO_TEST_ROOT=cls.ca)
+        for v in ("SECUREIO_ROOT_CERT", "SECUREIO_RECOVERY_KEY", "SECUREIO_DECOY_KEY"):
+            os.environ.pop(v, None)
+        cls.ca_keys = make_ca(cls.ca)
+        keys_mod = sys.modules[PACK + ".keys"]
+        cls.rec_pub, cls.rec_id, _ = keys_mod.SecureIOTestRecoveryKey().get()
+        cls.decoy_pub, cls.decoy_id, info = keys_mod.SecureIODecoyKey().get()
+        assert "created now" in info
+        os.makedirs(os.path.join(cls.inp, "decoys"))
+        g = torch.Generator().manual_seed(11)
+        for i in range(3):                                   # "landscapes": smooth gradients, bigger than the reals
+            arr = np.zeros((300, 400, 3), np.uint8)
+            arr[..., i] = np.linspace(0, 255, 400, dtype=np.uint8)[None, :]
+            arr[..., (i + 1) % 3] = np.linspace(0, 255, 300, dtype=np.uint8)[:, None]
+            Image.fromarray(arr).save(os.path.join(cls.inp, "decoys", f"landscape{i}.jpg"), quality=90)
+        cls.img = torch.rand(1, 60, 80, 3, generator=g)
+
+    def test_ceio_v3_core(self):
+        real_sk, real_raw = ceio.generate_keypair()
+        rec_sk, rec_raw = ceio.generate_keypair()
+        dec_sk, dec_raw = ceio.generate_keypair()
+        other_sk, _ = ceio.generate_keypair()
+        pk = ceio.X25519PublicKey.from_public_bytes
+        data = ceio.seal_decoy(b"REAL" * 5000, {"name": "grandma.png"}, [pk(real_raw), pk(rec_raw)],
+                               (b"boring", {"name": "lake.png"}, [pk(dec_raw)]))
+        h = ceio.read_header(data)
+        self.assertEqual((h["version"], h["recipients"], h["payloads"]), (3, 4, 2))
+        self.assertEqual(len(data), h["header_len"] + 81 * 4 + 2 * h["payload_len"])
+        for s in (b"grandma", b"lake", b"REAL"):
+            self.assertNotIn(s, data)
+        for sk in (real_sk, rec_sk):
+            self.assertEqual(ceio.open_(data, sk), ({"name": "grandma.png"}, b"REAL" * 5000))
+        self.assertEqual(ceio.open_(data, dec_sk), ({"name": "lake.png"}, b"boring"))
+        with self.assertRaisesRegex(ceio.CeioError, "not one of"):
+            ceio.open_(data, other_sk)
+        # without a decoy: same layout (random second payload), so a file never shows whether it has a decoy
+        plain = ceio.seal_decoy(b"REAL" * 5000, {"name": "grandma.png"}, [pk(real_raw), pk(rec_raw)])
+        hp = ceio.read_header(plain)
+        self.assertEqual((len(plain), hp["recipients"], hp["payload_len"]), (len(data), 4, h["payload_len"]))
+        self.assertEqual(ceio.open_(plain, real_sk)[1], b"REAL" * 5000)
+        # slot order and payload order vary from file to file
+        orders = {tuple(ceio.read_header(ceio.seal_decoy(b"x", {}, [pk(real_raw)], (b"y", {}, [pk(dec_raw)])))
+                        ["key_ids"]).index(ceio.key_id_for(real_raw).hex()) for _ in range(30)}
+        self.assertGreater(len(orders), 1)
+        bad = bytearray(data)
+        bad[-1] ^= 1                                             # damages the second payload only
+        failed = 0
+        for sk in (real_sk, dec_sk):
+            try:
+                ceio.open_(bytes(bad), sk)
+            except ceio.CeioError:
+                failed += 1
+        self.assertEqual(failed, 1)
+        with self.assertRaisesRegex(ceio.CeioError, "file length"):
+            ceio.open_(data[:-1], real_sk)
+
+    def test_saver_decoy_and_opaque(self):
+        leaf = make_leaf(self.ca_keys, self.keys, "s1")
+        path = nodes.SaveEncryptedImageWithFilename().save(
+            self.img, leaf, "secure/vast_out", "Family/Grandma", "grandma_1962", "error", True,
+            recovery_recipient=self.rec_pub, decoy_recipient=self.decoy_pub, opaque_names=True,
+            original="1962/grandma.jpg", original_sha256="ab" * 32, prompt={"1": {"class_type": "X"}},
+            extra_pnginfo={"workflow": {"nodes": []}})["result"][0]
+        self.assertEqual(os.path.dirname(path), os.path.join(self.out, "secure", "vast_out"))   # flat, no mirror
+        self.assertRegex(os.path.basename(path), r"^[0-9a-f]{24}\.ceio$")
+        data = Path(path).read_bytes()
+        for s in (b"grandma", b"Grandma", b"Family", b"1962", b"landscape"):
+            self.assertNotIn(s, data)
+        # real key: real pixels, real name and subfolder back from inside the ciphertext
+        out = run_loader("", loaders.KEY_MATCH, ceio_path=path)
+        want = np.clip(np.round(self.img[0].numpy() * 255), 0, 255).astype(np.uint8)
+        self.assertTrue(np.array_equal(np.round(out[0][0].numpy() * 255).astype(np.uint8), want))
+        self.assertEqual((out[4], out[10], out[9], out[12]),
+                         ("grandma_1962.png", "grandma_1962", "secure/vast_out/Family/Grandma", "1962/grandma.jpg"))
+        self.assertEqual(out[2], {"1": {"class_type": "X"}})
+        # decoy key: a landscape, same size, its own name, no prompt / workflow / provenance
+        d = run_loader("", loaders.KEY_DECOY, ceio_path=path)
+        self.assertEqual((d[6], d[7], d[14]), (60, 80, self.decoy_id))
+        self.assertRegex(d[4], r"^landscape\d\.png$")
+        self.assertEqual((d[9], d[12], d[2]), ("secure/vast_out", "", {}))
+        self.assertNotIn("workflow", d[3])
+        self.assertFalse(np.array_equal(np.round(d[0][0].numpy() * 255).astype(np.uint8), want))
+        self.assertIn("decoy key stays", run_loader("", loaders.KEY_DECOY, ceio_path=path,
+                                                    delete_leaf_after_use=True)[15])
+        self.assertTrue(os.path.isfile(loaders.decoy_key_path()))
+        # the decoy key in the key dir is never matched by '(match key_id)'
+        import shutil
+        for ext in (".ceio.json", ".crt"):
+            shutil.copy(loaders.decoy_key_path()[:-len(".ceio.json")] + ext, os.path.join(self.keys, "zz_found" + ext))
+        os.remove(os.path.join(self.keys, "s1.ceio.json"))
+        with self.assertRaisesRegex(ceio.CeioError, "no key in"):
+            run_loader("", loaders.KEY_MATCH, ceio_path=path)
+        for ext in (".ceio.json", ".crt"):
+            os.remove(os.path.join(self.keys, "zz_found" + ext))
+        # what the CLI gives someone who found the decoy key
+        cli_out = os.path.join(self.root, "cli")
+        os.makedirs(cli_out)
+        self.assertEqual(ceio.main(["decrypt", "--key", loaders.decoy_key_path(), path, "-o",
+                                    os.path.join(cli_out, "x.png")]), 0)
+        self.assertEqual(Image.open(os.path.join(cli_out, "x.png")).size, (80, 60))
+        info, _ = loaders.SecureIOInspectCeio().inspect(path)
+        self.assertIn("4 slot(s)", info)
+        self.assertIn("private.ceio.json", info)
+
+    def test_encrypt_folder_decoy_opaque(self):
+        batch = sys.modules[PACK + ".batch"]
+        os.makedirs(os.path.join(self.inp, "album", "kids"))
+        g = torch.Generator().manual_seed(12)
+        want = {}
+        for rel, fmt in (("album/ben_age8.jpg", "JPEG"), ("album/kids/cheryl.png", "PNG")):
+            arr = (torch.rand(48, 64, 3, generator=g).numpy() * 255).astype(np.uint8)
+            Image.fromarray(arr).save(os.path.join(self.inp, rel), format=fmt)
+            want[os.path.basename(rel)] = Path(self.inp, rel).read_bytes()
+        r = batch.SecureIOEncryptFolder().encrypt("album", "*", True, "secure/enc_opaque", "overwrite", self.rec_pub,
+                                                  decoy_recipient=self.decoy_pub, opaque_names=True)["result"]
+        self.assertEqual(r[2], 2)
+        self.assertNotIn("ben", r[3])
+        enc = sorted(os.listdir(os.path.join(self.out, "secure", "enc_opaque")))
+        self.assertTrue(all(len(f) == 29 and f.endswith(".ceio") for f in enc), enc)   # flat, opaque
+        self.assertFalse([f for f in os.listdir(self.keys) if "ben" in f or "cheryl" in f])   # leaf names too
+        L = batch.LoadEncryptedImagesFromFolder()
+        dec = L.execute("output", "secure/enc_opaque", True, loaders.KEY_DECOY, True)
+        self.assertTrue(all(n.startswith("landscape") for n in dec[2]), dec[2])
+        self.assertEqual(sorted((w, h) for w, h in zip(dec[6], dec[7])), [(64, 48), (64, 48)])
+        self.assertEqual(len([f for f in os.listdir(self.keys) if f.endswith(".ceio.json")]), 2)   # leaves untouched
+        real = L.execute("output", "secure/enc_opaque", True, loaders.KEY_MATCH, True)
+        self.assertEqual(sorted(zip(real[2], real[4])), [("ben_age8.jpg", "album"), ("cheryl.png", "album/kids")])
+        for name, sha in zip(real[2], real[5]):
+            self.assertEqual(sha, hashlib_sha(want[name]))                  # original bytes, unchanged
+        self.assertEqual([f for f in os.listdir(self.keys) if f.endswith(".ceio.json")], [])
+        self.assertTrue(os.path.isfile(loaders.decoy_key_path()))
+        # opaque names alone, no decoy: still v3, real name restored
+        p = nodes.SaveEncryptedImageWithFilename().save(self.img, self.rec_pub, "secure/o", "x", "only_opaque",
+                                                        "error", True, opaque_names=True)["result"][0]
+        self.assertEqual(ceio.read_header(Path(p).read_bytes())["version"], 3)
+        o = run_loader("", loaders.KEY_RECOVERY, ceio_path=p)
+        self.assertEqual((o[4], o[9]), ("only_opaque.png", "secure/o/x"))
+        with self.assertRaisesRegex(ceio.CeioError, "sealed to key_id"):
+            run_loader("", loaders.KEY_DECOY, ceio_path=p)
+
+    def test_video_decoy(self):
+        from comfy_api.latest import InputImpl, Types
+        video = sys.modules[PACK + ".video"]
+        frames = torch.stack([torch.full((32, 48, 3), (i % 5) / 5.0) for i in range(10)])
+        dv = InputImpl.VideoFromComponents(Types.VideoComponents(images=frames[:6] * 0.2, frame_rate=Fraction(24)))
+        dv.save_to(os.path.join(self.inp, "decoys", "beach.mp4"), format=Types.VideoContainer.MP4,
+                   codec=Types.VideoCodec.H264)
+        path = nodes.SaveEncryptedVideoWithFilename().save(
+            self.rec_pub, "secure/vid", "Family", "orbit_ben", "error", True, images=frames, fps=24.0,
+            decoy_recipient=self.decoy_pub, opaque_names=True)["result"][0]
+        real = video.LoadEncryptedVideo().execute("", loaders.KEY_RECOVERY, False, ceio_path=path)
+        fake = video.LoadEncryptedVideo().execute("", loaders.KEY_DECOY, False, ceio_path=path)
+        self.assertEqual((real[4], real[6], real[8]), (10, "orbit_ben.mp4", "secure/vid/Family"))
+        self.assertEqual((fake[4], fake[6], fake[8]), (6, "beach.mp4", "secure/vid"))
+
+
+class FakeClip:
+    """Stands in for a CLIP: records what was tokenized; `fail` makes tokenize raise with the text in the message."""
+
+    def __init__(self, fail=False):
+        self.seen, self.fail = [], fail
+
+    def tokenize(self, text):
+        if self.fail:
+            raise ValueError(f"cannot tokenize {text!r}")
+        self.seen.append(text)
+        return {"tokens": text}
+
+    def encode_from_tokens_scheduled(self, tokens):
+        return [["cond", {"len": len(tokens["tokens"])}]]
+
+
+class TextTest(unittest.TestCase):
+    """Encrypted prompts: encrypt folder (texts) -> Encrypted Text Encode / Load Encrypted Text -> saver secure_text."""
+
+    SECRET = "Benjamin16 at age eight, hazel eyes, freckles on the left cheek, standing by the red door"
+
+    @classmethod
+    def setUpClass(cls):
+        cls.text = sys.modules[PACK + ".text"]
+        cls.batch = sys.modules[PACK + ".batch"]
+        keys_mod = sys.modules[PACK + ".keys"]
+        cls.root = tempfile.mkdtemp(dir=SCRATCH)
+        cls.out, cls.inp, cls.kdir, ca = (os.path.join(cls.root, d) for d in ("output", "input", "keys", "ca"))
+        for d in (cls.out, cls.inp, cls.kdir):
+            os.makedirs(d)
+        os.environ.update(SECUREIO_KEY_DIR=cls.kdir, SECUREIO_TEST_ROOT=ca)
+        for v in ("SECUREIO_ROOT_CERT", "SECUREIO_RECOVERY_KEY"):
+            os.environ.pop(v, None)
+        make_ca(ca)
+        cls.rec_pub, cls.rec_id, _ = keys_mod.SecureIOTestRecoveryKey().get()
+
+    def setUp(self):
+        folder_paths.set_output_directory(self.out)
+        folder_paths.set_input_directory(self.inp)
+        os.environ.update(SECUREIO_KEY_DIR=self.kdir, SECUREIO_TEST_ROOT=os.path.join(self.root, "ca"))
+
+    def encrypt(self, sub, files):
+        os.makedirs(os.path.join(self.inp, sub), exist_ok=True)
+        for name, body in files.items():
+            Path(self.inp, sub, name).write_bytes(body)
+        r = self.batch.SecureIOEncryptFolder().encrypt(sub, "*", False, "secure/" + sub, "overwrite", self.rec_pub,
+                                                       media="texts")["result"]
+        d = os.path.normpath(os.path.join(r[1], sub))
+        return sorted(os.path.join(d, f) for f in os.listdir(d))
+
+    def assert_secret_absent(self, data, label):
+        for s in (self.SECRET, "hazel", "freckles"):
+            self.assertNotIn(s.encode(), data, label)
+
+    def test_encode_round_trip(self):
+        (path,) = self.encrypt("prompts", {"p1.txt": ("﻿" + self.SECRET).encode()})
+        data = Path(path).read_bytes()
+        h = ceio.read_header(data)
+        self.assertTrue(h["flags"] & ceio.FLAG_TEXT)
+        self.assertEqual((h["version"], h["key_ids"][1]), (2, self.rec_id))
+        self.assert_secret_absent(data, path)
+        self.assertEqual(len([f for f in os.listdir(self.kdir) if f.endswith(".ceio.json")]), 1)
+        clip = FakeClip()
+        cond, name, sha, key_id, info = self.text.SecureIOEncryptedTextEncode().encode(
+            clip, "", loaders.KEY_MATCH, True, ceio_path=path)
+        self.assertEqual(clip.seen, [self.SECRET])                  # BOM stripped, text reached the encoder
+        self.assertEqual(cond, [["cond", {"len": len(self.SECRET)}]])
+        self.assertEqual(name, "p1.txt")
+        self.assertEqual(key_id, h["key_ids"][0])
+        self.assertEqual(sha, hashlib_sha(("﻿" + self.SECRET).encode()))
+        for v in (name, sha, key_id, info):
+            self.assertNotIn("hazel", v)
+        self.assertIn("leaf deleted", info)
+        self.assertEqual([f for f in os.listdir(self.kdir) if f.endswith(".ceio.json")], [])
+        with self.assertRaisesRegex(ceio.CeioError, "no key in"):  # leaf gone; recovery still opens it
+            self.text.LoadEncryptedText().execute("", loaders.KEY_MATCH, True, ceio_path=path)
+        out = self.text.LoadEncryptedText().execute("", loaders.KEY_RECOVERY, True, ceio_path=path)
+        self.assertEqual(out[0], self.SECRET)
+        self.assertEqual(out[3], self.rec_id)
+        self.assertTrue(os.path.isfile(os.path.join(self.root, "ca", "recovery.ceio.json")))
+
+    def test_dropdown_and_validate(self):
+        (path,) = self.encrypt("drop", {"d.txt": b"a quiet street"})
+        rel = "drop_in/d.txt.ceio"
+        os.makedirs(os.path.join(self.inp, "drop_in"), exist_ok=True)
+        os.replace(path, os.path.join(self.inp, rel))
+        T = self.text.LoadEncryptedText
+        self.assertIn(rel, T.INPUT_TYPES()["required"]["text_file"][0])
+        self.assertIs(T.VALIDATE_INPUTS(rel, loaders.KEY_MATCH), True)
+        self.assertIsInstance(T.VALIDATE_INPUTS("../x.ceio", loaders.KEY_MATCH), str)
+        self.assertEqual(T().execute(rel, loaders.KEY_MATCH, True)[0], "a quiet street")
+        E = self.text.SecureIOEncryptedTextEncode
+        self.assertEqual(list(E.INPUT_TYPES()["required"])[0], "clip")
+
+    def test_encoder_error_hides_text(self):
+        (path,) = self.encrypt("err", {"e.txt": self.SECRET.encode()})
+        with self.assertRaises(RuntimeError) as cm:
+            self.text.SecureIOEncryptedTextEncode().encode(FakeClip(fail=True), "", loaders.KEY_RECOVERY, False,
+                                                           ceio_path=path)
+        self.assertNotIn("hazel", str(cm.exception))
+        self.assertIsNone(cm.exception.__cause__)
+        self.assertTrue(cm.exception.__suppress_context__)
+
+    def test_kinds_kept_apart(self):
+        (tpath,) = self.encrypt("mixed", {"t.txt": b"prompt text"})
+        img = torch.rand(1, 8, 8, 3, generator=torch.Generator().manual_seed(9))
+        ipath = nodes.SaveEncryptedImageWithFilename().save(img, self.rec_pub, "secure/mixed", "", "i",
+                                                            "overwrite", True)["result"][0]
+        with self.assertRaisesRegex(ValueError, "holds text"):
+            loaders.LoadEncryptedImageWithMetadata().execute("", loaders.KEY_RECOVERY, False, ceio_path=tpath)
+        with self.assertRaisesRegex(ValueError, "not a text"):
+            self.text.LoadEncryptedText().execute("", loaders.KEY_RECOVERY, False, ceio_path=ipath)
+        folder = os.path.join(self.out, "secure", "mixed")
+        norm = lambda ps: [os.path.normpath(p) for p in ps]   # noqa: E731
+        self.assertEqual(norm(self.batch.ceio_files(folder, True, kind="text")), norm([tpath]))
+        self.assertEqual(norm(self.batch.ceio_files(folder, True, video=False)), norm([ipath]))
+        self.assertEqual(self.batch.ceio_files(folder, True, video=True), [])
+
+    def test_refusals(self):
+        with self.assertRaisesRegex(ValueError, "not UTF-8"):
+            self.encrypt("bad", {"b.txt": b"\xff\xfe\x00bad"})
+        with self.assertRaisesRegex(ValueError, "decoys"):
+            self.batch.SecureIOEncryptFolder().encrypt("bad", "*", False, "secure/bad2", "overwrite", self.rec_pub,
+                                                       media="texts", decoy_recipient=self.rec_pub)
+
+    def test_saver_seals_secure_text(self):
+        img = torch.rand(1, 8, 8, 3, generator=torch.Generator().manual_seed(10))
+        path = nodes.SaveEncryptedImageWithFilename().save(img, self.rec_pub, "secure/st", "", "s", "overwrite",
+                                                           True, secure_text=self.SECRET)["result"][0]
+        data = Path(path).read_bytes()
+        self.assert_secret_absent(data, path)
+        _, body = ceio.open_(data, ceio._load_key(os.path.join(self.root, "ca", "recovery.ceio.json")))
+        self.assertEqual(Image.open(io.BytesIO(body)).text["secure_text"], self.SECRET)
+        path2 = nodes.SaveEncryptedImageWithFilename().save(img, self.rec_pub, "secure/st", "", "s2", "overwrite",
+                                                            False, secure_text=self.SECRET)["result"][0]
+        _, body2 = ceio.open_(Path(path2).read_bytes(),
+                              ceio._load_key(os.path.join(self.root, "ca", "recovery.ceio.json")))
+        self.assertNotIn("secure_text", Image.open(io.BytesIO(body2)).text)   # embed_workflow off: not stored
+
+    def test_cli_text(self):
+        src = os.path.join(self.root, "cli.txt")
+        Path(src).write_text(self.SECRET, encoding="utf-8")
+        out = os.path.join(self.inp, "cli.txt.ceio")
+        self.assertEqual(ceio.main(["encrypt", "--text", "--recipient", self.rec_pub, src, "-o", out]), 0)
+        self.assertTrue(ceio.read_header(Path(out).read_bytes())["flags"] & ceio.FLAG_TEXT)
+        self.assertEqual(self.text.LoadEncryptedText().execute("cli.txt.ceio", loaders.KEY_RECOVERY, False)[0],
+                         self.SECRET)
+        bad = os.path.join(self.root, "bad.bin")
+        Path(bad).write_bytes(b"\xff\xfe\x00")
+        self.assertEqual(ceio.main(["encrypt", "--text", "--recipient", self.rec_pub, bad, "-o", bad + ".ceio"]), 1)
+        self.assertFalse(os.path.exists(bad + ".ceio"))
+
+
 def hashlib_sha(b):
     import hashlib
     return hashlib.sha256(b).hexdigest()
